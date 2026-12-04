@@ -201,8 +201,11 @@ check("the caller hears the message two seconds after the ringing began",
       "%d ms after the first ring" % (line_1 - ring_1) if None not in (ring_1, line_1) else "it is never heard")
 check("the whole message, once: no second playing", 13 <= heard(hang, 1600) <= 17,
       "%d windows of 200 ms" % heard(hang, 1600))
-check("the service hangs up (BYE) within two and a half seconds of the message's end",
-      sent is None and None not in (bye, line_end) and 0 <= bye - line_end <= 2500,
+# The message's last sound must have reached the caller before the BYE. A
+# service that ends the call on the message's last frame sends that sound with
+# the BYE, and the window it lies in is then stamped at the BYE itself.
+check("the service hangs up (BYE) after the message's last sound, within two and a half seconds of it",
+      sent is None and None not in (bye, line_end) and 50 <= bye - line_end <= 2500,
       "BYE %s ms after the last of the message" % (bye - line_end if None not in (bye, line_end) else "never"))
 check("the call is over about five seconds after the answer", None not in (acked, bye) and 4500 <= bye - acked <= 8000,
       "%s ms" % (bye - acked if None not in (acked, bye) else "?"))

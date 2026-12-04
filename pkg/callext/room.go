@@ -23,11 +23,12 @@ const (
 	// maxRingback bounds the ringing tone. Nothing should ring for longer than
 	// the application keeps a caller queued (90 s today); this is a safety net.
 	maxRingback = 10 * time.Minute
-	// hangupTail is how long the service waits after the last frame of a
-	// "hangup" message before it ends the call. That frame has only just been
-	// handed to the leg, and the far end plays it a moment later (the network,
-	// and its own buffer): a BYE sent at once cuts the message's last word off
-	// in the caller's ear.
+	// hangupTail is the silence that follows a "hangup" message before the
+	// service ends the call. The leg does not send the end of what it is given
+	// until more sound comes after it (it resamples, and it sends whole
+	// frames), and the far end plays what it gets a moment later (the network,
+	// and its own buffer): a BYE sent right after the message's last frame
+	// cuts the last word off in the caller's ear.
 	hangupTail = 300 * time.Millisecond
 	// ringVolume is the amplitude of the ringing tone, as LiveKit's own
 	// transfer tone uses.
@@ -271,9 +272,9 @@ func (rb *ringback) stop() {
 // With "wait" the caller hears the message, the tone for "every", the message
 // again, and so on. Each of those rings starts over with the tone, so the
 // message never follows straight on a cut-off tone as long as "every" ends in
-// the quiet part of a ring. With "hangup" the caller hears the message once,
-// and hangupTail later the player closes rb.over: the call is to end (see
-// Closed).
+// the quiet part of a ring. With "hangup" the caller hears the message once
+// and hangupTail of silence after it, and then the player closes rb.over: the
+// call is to end (see Closed).
 //
 // A message file that cannot be used is reported once. With "wait" the caller
 // hears the tone alone for the rest of the wait. With "hangup" the call ends
@@ -314,10 +315,12 @@ func (r *room) playWaiting(ctx context.Context, rb *ringback) error {
 		}
 		rb.lines.Add(1)
 		if in.hangup {
-			select {
-			case <-ctx.Done():
+			// The caller hears the last of the message first: see hangupTail.
+			if err := msdk.PlayAudio(ctx, rb.leg, msdk.DefFrameDur, quiet(rb.leg.SampleRate(), hangupTail)); err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
 				return ctx.Err()
-			case <-time.After(hangupTail): // the caller hears the last of it first
 			}
 			close(rb.over)
 			return nil
@@ -352,6 +355,15 @@ func (r *room) awaitInstruction(ctx context.Context, leg msdk.PCM16Writer, p *pr
 // framesIn is how many 20 ms frames of the tone last d.
 func framesIn(d time.Duration) int {
 	return int(d / msdk.DefFrameDur)
+}
+
+// quiet is d of silence, in 20 ms frames at a leg's rate.
+func quiet(rate int, d time.Duration) []msdk.PCM16Sample {
+	frames := make([]msdk.PCM16Sample, framesIn(d))
+	for i := range frames {
+		frames[i] = make(msdk.PCM16Sample, rate/msdk.DefFramesPerSec)
+	}
+	return frames
 }
 
 // lookout is the caller's leg while the ringing tone waits for an instruction.

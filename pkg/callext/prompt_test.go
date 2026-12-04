@@ -424,9 +424,10 @@ func TestHangupMessageOnceThenTheCallEnds(t *testing.T) {
 	p.serve(says(store(t, dir, toneWav(lineSeconds)), "hangup"))
 	r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
 
-	// The message's last frame has only just left the service when the player
-	// is done with it. The call must outlast that frame, or the far end loses
-	// the message's last word to the BYE.
+	// A leg sends the end of what it is given only when more sound comes after
+	// it, and the far end plays it a moment later still. The call must outlast
+	// the message's last frame, with silence, or the far end loses the
+	// message's last word to the BYE.
 	require.Eventually(t, func() bool { return l.count(lineFrame) >= lineFrames-2 }, 5*time.Second, 2*time.Millisecond)
 	time.Sleep(hangupTail / 3)
 	require.False(t, ready(closed), "the call is not ended in the same instant as the last frame")
@@ -434,9 +435,10 @@ func TestHangupMessageOnceThenTheCallEnds(t *testing.T) {
 	require.Eventually(t, func() bool { return ready(closed) }, 5*time.Second, 5*time.Millisecond,
 		"after the message the room tells the call it is gone")
 	runs := l.runs()
-	require.Equal(t, "tl", kinds(runs), "the tone, then the message once, and nothing after it")
+	require.Equal(t, "tls", kinds(runs), "the tone, the message once, then silence to the end")
 	require.InDelta(t, 5, runs[0].n, 2)
 	require.InDelta(t, lineFrames, runs[1].n, 2)
+	require.Equal(t, framesIn(hangupTail), runs[2].n, "the silence that carries the message's last sound out")
 	require.Equal(t, livekit.DisconnectReason_CLIENT_INITIATED, r.ClosedReason())
 	require.Same(t, l, inner.output(), "the leg went back to the room, which closes it with the call")
 
@@ -464,7 +466,7 @@ func TestAnInstructionThatComesLate(t *testing.T) {
 
 	require.Eventually(t, func() bool { return ready(closed) }, 5*time.Second, 5*time.Millisecond)
 	runs := l.runs()
-	require.Equal(t, "tl", kinds(runs))
+	require.Equal(t, "tls", kinds(runs))
 	require.InDelta(t, 20, runs[0].n, 2, "picked up at the second look, 400 ms in")
 	require.NoError(t, r.Close())
 }
@@ -612,6 +614,27 @@ func TestASellerArrivesInTheMiddleOfTheMessage(t *testing.T) {
 			require.NoError(t, r.Close())
 		})
 	}
+}
+
+// A seller arrives in the silence after a "hangup" message, before the call
+// has ended: the silence is cut off there, and the call goes on.
+func TestASellerArrivesInTheSilenceAfterAHangupMessage(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, dir := withPrompts(t, 60*time.Millisecond, time.Minute)
+	ext := newExt(t, conf, 100*time.Millisecond)
+	p := &participant{}
+	p.serve(says(store(t, dir, toneWav(lineSeconds)), "hangup"))
+	r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
+	require.Eventually(t, func() bool { return l.count(quietFrame) >= 2 }, 5*time.Second, 2*time.Millisecond, "the silence must have begun")
+
+	close(inner.subscribed)
+	require.Eventually(t, func() bool { return inner.output() == msdk.PCM16Writer(l) }, time.Second, 2*time.Millisecond,
+		"the leg must go to the room once someone is there")
+	time.Sleep(hangupTail + 200*time.Millisecond) // longer than what was left of the silence
+	require.Less(t, l.count(quietFrame), framesIn(hangupTail), "the silence was cut off, not played out")
+	require.False(t, ready(closed), "the call goes on with the seller")
+	require.Zero(t, l.closes.Load())
+	require.NoError(t, r.Close())
 }
 
 // The caller hangs up in the middle of the message.
