@@ -6,7 +6,8 @@ Creates trunks and a dispatch rule on the LiveKit server, then places:
     customer, and a control leg),
   - the same three outbound calls over TCP plus three at once,
   - one inbound call, acting as the carrier itself: it listens for the ringing
-    tone, then brings a second leg into the caller's room and listens for it.
+    tone and the recorded line between rings, then brings a second leg into
+    the caller's room in the middle of the line and listens for it.
 In `waited` mode it places dials that wait for the answer, the way the
 application places manual and consult legs.
 It prints what the caller side and the room saw. run.sh collects the rest.
@@ -336,10 +337,16 @@ if not media_host or not media_port:
     say("inbound: no media address in the answer")
     sys.exit(2)
 caller.send_to(media_host, media_port)
-time.sleep(3.5)  # nobody else is in the room: the caller should hear ringing
+# Nobody else is in the room. With the wait prompt of run.sh (the line after
+# 2 s of ringing, then after every 5 s; the line is 3 s long) the caller should
+# hear, counted from the answer: a ring at 0 s, the line from 2 to 5 s, a ring
+# at 5 s, and the line again from 10 to 13 s.
+time.sleep(11.4)
 
-# The other party arrives: a second leg into the caller's room. Its far end
-# (the stand-in carrier) answers after a second and sends 1000 Hz.
+# The other party arrives, in the middle of the second playing of the line: a
+# second leg into the caller's room. The room listens to that leg from the
+# moment it is dialled, so the caller's wait ends here. Its far end (the
+# stand-in carrier) answers a second later and sends 1000 Hz.
 rooms = [r.get("name", "") for r in twirp("RoomService", "ListRooms", {}).get("rooms", [])]
 inbound_room = next((name for name in rooms if name.startswith("inbound-org1")), None)
 if not inbound_room:

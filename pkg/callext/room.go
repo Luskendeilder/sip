@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	msdk "github.com/livekit/media-sdk"
@@ -180,15 +181,16 @@ func (r *room) Subscribed() <-chan struct{} {
 // the room and the tone is played into it instead. The moment the room has
 // someone to listen to, the tone stops and the writer goes to the room. A
 // caller on an answered line otherwise sits in silence while the application
-// finds an agent, and hangs up.
+// finds an agent, and hangs up. With inbound_wait_prompt the caller also hears
+// a recorded line between rings (see playWaiting).
 //
 // The tone is decided once, the first time a leg is handed over. A call that
 // is answered before it is asked to wait (a PIN prompt), and a leg handed
 // back later (LiveKit's own transfer), never ring.
 //
 // The room's mixer never writes to the leg while the tone plays, so its
-// silence frames and the tone do not interleave. The tone is not published to
-// the room: recordings and the agent hear nothing of it.
+// silence frames and the tone do not interleave. Neither the tone nor the line
+// is published to the room: recordings and the agent hear nothing of them.
 func (r *room) WriteOutboundAudioTo(w msdk.PCM16Writer) msdk.PCM16Writer {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -225,19 +227,61 @@ func (r *room) shouldRingLocked() bool {
 	}
 }
 
-// ringback is one playing of the ringing tone into a call's SIP leg.
+// ringback is one playing of the ringing tone, and of the recorded line
+// between rings, into a call's SIP leg.
 type ringback struct {
 	leg     msdk.PCM16Writer // the leg's writer, kept from the room while the tone plays
 	started time.Time
 	cancel  context.CancelFunc
 	played  chan struct{} // closed when the player has written its last frame
+	lines   atomic.Int32  // how many times the recorded line was played to its end
 }
 
-// stop ends the tone and returns once no further frame can reach the leg, so
-// that a late tone frame never lands on top of the agent's first words.
+// stop ends the tone and the line, and returns once no further frame can
+// reach the leg, so that a late frame never lands on top of the agent's first
+// words.
 func (rb *ringback) stop() {
 	rb.cancel()
 	<-rb.played
+}
+
+// playWaiting is what the caller hears until someone is in the room: the
+// ringing tone, and with inbound_wait_prompt a recorded line between rings.
+// The tone plays for the prompt's "after", then the line, then the tone for
+// its "every", then the line again, and so on. Each ring starts over with the
+// tone, so the line never follows straight on a cut-off tone as long as both
+// times end in the quiet part of a ring.
+//
+// It returns when ctx is cancelled, which is how the tone has always stopped.
+func (r *room) playWaiting(ctx context.Context, rb *ringback) error {
+	prompt := r.ext.prompt
+	line := prompt.framesFor(rb.leg.SampleRate())
+	if line == nil {
+		return tones.Play(ctx, rb.leg, ringVolume, tones.ETSIRinging)
+	}
+	for ring := prompt.after; ; ring = prompt.every {
+		if err := ringFor(ctx, rb.leg, ring); err != nil {
+			return err
+		}
+		if err := msdk.PlayAudio(ctx, rb.leg, msdk.DefFrameDur, line); err != nil {
+			return err
+		}
+		rb.lines.Add(1)
+	}
+}
+
+// ringFor plays the ringing tone for d, from the start of a ring.
+func ringFor(ctx context.Context, leg msdk.PCM16Writer, d time.Duration) error {
+	timed, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	err := tones.Play(timed, leg, ringVolume, tones.ETSIRinging)
+	if ctx.Err() != nil {
+		return ctx.Err() // stopped, whatever the tone's own clock says
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil // the time is up
+	}
+	return err
 }
 
 func (r *room) startRingback(leg msdk.PCM16Writer) *ringback {
@@ -245,9 +289,11 @@ func (r *room) startRingback(leg msdk.PCM16Writer) *ringback {
 	rb := &ringback{leg: leg, started: time.Now(), cancel: cancel, played: make(chan struct{})}
 	go func() {
 		defer close(rb.played)
-		err := tones.Play(ctx, leg, ringVolume, tones.ETSIRinging)
+		err := r.playWaiting(ctx, rb)
 		if err != nil && !errors.Is(err, context.Canceled) {
-			r.log.Infow("inbound ringback: cannot play tone", "error", err)
+			// The leg stopped taking audio, which is what a caller who hangs
+			// up looks like from here. The tone has always ended silently then.
+			r.log.Debugw("inbound ringback: the leg takes no more audio", "error", err)
 		}
 	}()
 	r.log.Infow("inbound ringback: started (until first subscribed track)")
@@ -276,7 +322,8 @@ func (r *room) startRingback(leg msdk.PCM16Writer) *ringback {
 }
 
 func (r *room) logStopped(rb *ringback, reason string) {
-	r.log.Infow("inbound ringback: stopped", "reason", reason, "afterMs", time.Since(rb.started).Milliseconds())
+	r.log.Infow("inbound ringback: stopped", "reason", reason, "afterMs", time.Since(rb.started).Milliseconds(),
+		"lines", rb.lines.Load())
 }
 
 func (r *room) Close() error {

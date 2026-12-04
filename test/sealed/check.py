@@ -100,6 +100,46 @@ check("and the other party hears the caller", up >= 5, "%d windows" % up)
 check("the caller does not hear itself", bool(caller) and heard(caller, 700) == 0,
       "%d windows listened to" % len(caller))
 
+print("== inbound: the recorded line between rings (inbound_wait_prompt)")
+
+
+def first(windows, freq, start=0):
+    """When `freq` was first heard at or after `start` (ms), or None."""
+    return next((t for t, freqs in windows if t >= start and freq in freqs), None)
+
+
+# run.sh asks for the line (three seconds of 1600 Hz) after 2 s of ringing and
+# then after every 5 s, so its second playing runs from 10 to 13 s after the
+# answer. drive.py brings the other party in at about 11.4 s. A window is
+# stamped when its 200 ms have been received.
+ring_1, line_1 = first(caller, 425), first(caller, 1600)
+line_2 = first(caller, 1600, line_1 + 7000) if line_1 else None
+loaded = sip.count('"msg":"inbound wait prompt: loaded"')
+check("the recording was read once, when the service started", loaded == 1, "%d times" % loaded)
+check("the caller hears the line two seconds after the ringing began",
+      None not in (ring_1, line_1) and 1400 <= line_1 - ring_1 <= 2800,
+      "%d ms after the first ring" % (line_1 - ring_1) if None not in (ring_1, line_1) else "it is never heard")
+whole = heard(caller, 1600, line_1, line_1 + 3400) if line_1 else 0
+check("the whole line is played, all three seconds of it", whole >= 13, "%d windows of 200 ms" % whole)
+rings_again = heard(caller, 425, line_1 + 2800, line_1 + 4600) if line_1 else 0
+check("then the ringing tone again", rings_again >= 3, "%d windows" % rings_again)
+between = heard(caller, 1600, line_1 + 3400, line_1 + 7400) if line_1 else -1
+check("the line is repeated after five seconds of ringing, and not before",
+      line_2 is not None and 7600 <= line_2 - line_1 <= 8600 and between == 0,
+      "%d ms after the first, %d windows in between" % (line_2 - line_1, between) if line_2 else "it is not heard again")
+second = heard(caller, 1600, line_2, hung_up) if None not in (line_2, hung_up) else 0
+m = re.search(r'"msg":"inbound ringback: stopped"[^\n]*"afterMs":(\d+)', sip)
+stopped_ms = int(m.group(1)) if m else -1
+check("the other party arrives in the middle of the second playing, and the line is cut off there",
+      3 <= second <= 12 and 10500 <= stopped_ms <= 12500,
+      "%d windows of it heard, not the 15 of a whole line; the wait ended %d ms after the answer" % (
+          second, stopped_ms))
+check("the service counted one line played to its end",
+      bool(re.search(r'"msg":"inbound ringback: stopped"[^\n]*"lines":1\b', sip)))
+check("the other party hears neither the ringing tone nor the line",
+      len(agent_far) >= 10 and heard(agent_far, 425) == 0 and heard(agent_far, 1600) == 0,
+      "%d windows listened to" % len(agent_far))
+
 print("== hang-up code in the participant_left webhook")
 
 

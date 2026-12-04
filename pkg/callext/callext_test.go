@@ -80,7 +80,21 @@ type leg struct {
 	frames atomic.Int64
 	loud   atomic.Int64 // frames that are not silence
 	closes atomic.Int64
+
+	mu    sync.Mutex
+	kinds []byte      // every frame in order: toneFrame, lineFrame or quietFrame
+	sizes map[int]int // how many frames of each length
 }
+
+// What a frame is, told by how loud it is: the ringing tone is played at half
+// of full scale, the recorded line of the tests (testdata/line-16k.ogg) at a
+// tenth.
+const (
+	toneFrame  = 't'
+	lineFrame  = 'l'
+	quietFrame = 's'
+	toneAbove  = 8000
+)
 
 func (l *leg) String() string { return "leg" }
 func (l *leg) SampleRate() int {
@@ -92,13 +106,71 @@ func (l *leg) SampleRate() int {
 func (l *leg) Close() error { l.closes.Add(1); return nil }
 func (l *leg) WriteSample(s msdk.PCM16Sample) error {
 	l.frames.Add(1)
+	peak := 0
 	for _, v := range s {
-		if v != 0 {
-			l.loud.Add(1)
-			break
+		peak = max(peak, int(v), -int(v))
+	}
+	kind := byte(quietFrame)
+	if peak != 0 {
+		l.loud.Add(1)
+		kind = lineFrame
+		if peak >= toneAbove {
+			kind = toneFrame
 		}
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.kinds = append(l.kinds, kind)
+	if l.sizes == nil {
+		l.sizes = make(map[int]int)
+	}
+	l.sizes[len(s)]++
 	return nil
+}
+
+// count is how many frames of a kind the leg was given.
+func (l *leg) count(kind byte) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, k := range l.kinds {
+		if k == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// run is a stretch of frames of one kind.
+type run struct {
+	kind byte
+	n    int
+}
+
+// runs is what the leg was given, as stretches of one kind in order.
+func (l *leg) runs() []run {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []run
+	for _, k := range l.kinds {
+		if len(out) > 0 && out[len(out)-1].kind == k {
+			out[len(out)-1].n++
+		} else {
+			out = append(out, run{kind: k, n: 1})
+		}
+	}
+	return out
+}
+
+// frameSizes is the set of frame lengths the leg was given.
+func (l *leg) frameSizes() []int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []int
+	for size := range l.sizes {
+		out = append(out, size)
+	}
+	return out
 }
 
 // participant stands in for the room's local participant. The server's echo

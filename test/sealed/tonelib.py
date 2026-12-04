@@ -17,11 +17,12 @@ RATE = 8000
 FRAME = 160  # 20 ms
 WINDOW = 1600  # 200 ms of audio per report
 RINGBACK = 425  # ETSI ringing tone
-# Every frequency a stand-in sends, plus the ringing tone. Far enough apart for
-# a 200 ms window to tell them from each other.
-KNOWN = (425, 600, 700, 900, 1000, 1300)
+WAIT_LINE = 1600  # the recording a waiting caller hears between rings (prompts/wait-1600hz.ogg)
+# Every frequency a stand-in sends, plus the ringing tone and the recorded
+# line. Far enough apart for a 200 ms window to tell them from each other.
+KNOWN = (425, 600, 700, 900, 1000, 1300, 1600)
 # A tone counts as heard above this amplitude (16-bit scale). The stand-ins
-# send at 8000; the ringing tone is about 16000.
+# send at 8000; the ringing tone and the recorded line are about 16000.
 HEARD_ABOVE = 1200
 
 

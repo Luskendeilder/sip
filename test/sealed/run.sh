@@ -55,6 +55,10 @@ ignore_local_addr_in_sdp: true
 sip_contact_user: u0047test
 skip_inbound_subscribe_wait: true
 inbound_ringback_until_subscribed: true
+inbound_wait_prompt:
+  file: /prompts/wait-1600hz.ogg
+  after: 2s
+  every: 5s
 logging:
   level: info
   json: true
@@ -100,7 +104,10 @@ run_py "$P-carrier" fake_carrier.py
 run_py "$P-carrier0" fake_carrier.py -e CARRIER_DELAY_MS=0
 docker run -d --name "$P-lk" --network "$NET" -v "$OUT/livekit.yaml:/livekit.yaml:ro" "$LIVEKIT_IMAGE" --config /livekit.yaml >/dev/null
 sleep 4
-docker run -d --name "$P-sip" --network "$NET" -v "$OUT/sip.yaml:/sip/config.yaml:ro" "$IMAGE" >/dev/null
+# The recorded line of inbound_wait_prompt is a file in a mounted folder, as in
+# production: three seconds of a 1600 Hz tone here, so that it can be told from
+# the ringing tone and from every stand-in.
+docker run -d --name "$P-sip" --network "$NET" -v "$OUT/sip.yaml:/sip/config.yaml:ro" -v "$H/prompts:/prompts:ro" "$IMAGE" >/dev/null
 sleep 6
 
 echo "### placing test calls (about a minute and a half)"

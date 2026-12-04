@@ -9,6 +9,8 @@
 
 package config
 
+import "time"
+
 // TilbyderenConfig holds the fork-only keys. All default to upstream
 // behaviour when absent.
 type TilbyderenConfig struct {
@@ -53,9 +55,48 @@ type TilbyderenConfig struct {
 	// See pkg/callext (room.WriteOutboundAudioTo).
 	InboundRingbackUntilSubscribed bool `yaml:"inbound_ringback_until_subscribed"`
 
+	// InboundWaitPrompt adds a recorded line to that ringing tone: the waiting
+	// caller hears who they have reached, between rings. Off when no file is
+	// named. See InboundWaitPromptConfig and pkg/callext (room.playWaiting).
+	InboundWaitPrompt InboundWaitPromptConfig `yaml:"inbound_wait_prompt"`
+
 	// EventStream writes every signaling event and every call record update
 	// of this node to a Redis stream. See pkg/eventsink. Off by default.
 	EventStream EventStreamConfig `yaml:"event_stream"`
+}
+
+// InboundWaitPromptConfig is a recorded line for the caller of an inbound call
+// that is waiting for someone to join its room. It belongs to the ringing tone
+// of InboundRingbackUntilSubscribed and is played only with it: the caller
+// hears the tone for After, the line, the tone for Every, the line again, and
+// so on, until someone is in the room or the call ends. Whoever joins cuts the
+// line off at once, as they cut the tone off.
+//
+// Like the tone, the line is written to the caller's SIP leg only. It is not
+// published to the room, so the agent and the recordings never get it.
+type InboundWaitPromptConfig struct {
+	// File is the path of the recording: Ogg Vorbis, mono, any sample rate
+	// (16 kHz is what a G.722 leg plays without resampling), at most 1 MiB.
+	//
+	// The file is looked at for every call and read again when it has
+	// changed, so the recording is replaced by replacing the file, with no
+	// restart. Mount the FOLDER it is in, not the file: a container does not
+	// see a single mounted file being replaced.
+	//
+	// No file at the path means no line: callers hear the tone alone. That is
+	// the off switch. A file that cannot be used (not Ogg Vorbis, not mono,
+	// too large) is reported as an error in the log, once, and callers hear
+	// the tone alone until it is replaced.
+	File string `yaml:"file"`
+
+	// After is how long the tone plays before the first line. Default 2s: the
+	// first ring (one second of tone) and one second of quiet.
+	After time.Duration `yaml:"after"`
+
+	// Every is how long the tone plays between two lines. Default 20s: four
+	// rings. The tone starts over after each line, so a multiple of five
+	// seconds always ends in the quiet part of a ring.
+	Every time.Duration `yaml:"every"`
 }
 
 // OutboundRegistration tells LK-SIP to keep an active SIP REGISTER

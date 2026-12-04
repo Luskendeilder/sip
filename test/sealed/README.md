@@ -43,14 +43,22 @@ coming back (`tonelib.py`). The carrier sends 1000 Hz, or the frequency listed
 for the dialled number in `fake_carrier.TONES`; the inbound caller sends
 700 Hz; the ringing tone is 425 Hz. So the logs say who heard whom, and when.
 
+The recorded line a waiting caller hears between rings (`inbound_wait_prompt`)
+is a file in `prompts/`, mounted into the image as a folder the way production
+mounts it: three seconds of 1600 Hz, so that it too can be told apart. It was
+made with
+
+    ffmpeg -f lavfi -i "sine=frequency=1600:duration=3:sample_rate=16000" -af volume=4 -ac 1 -c:a libvorbis -q:a 4 wait-1600hz.ogg
+
 ## The calls
 
 - Outbound over UDP: busy (486), ring-out (our own ring timeout), answered then hung up by the far end.
 - A warm-transfer room: a customer leg, a consult leg created with `tilbyderen.consult_mute` naming the customer, and a control leg without it. Each far end has its own tone.
 - The same three outbound calls over TCP, then three at once.
-- One inbound call. The caller is alone in its room for three and a half
-  seconds, then a second leg is brought into the room, and seven and a half
-  seconds later the caller hangs up.
+- One inbound call. The caller is alone in its room for eleven and a half
+  seconds: long enough for a ring, the recorded line, another ring and half of
+  the line again. Then a second leg is brought into the room, in the middle of
+  that second playing, and seven and a half seconds later the caller hangs up.
 - Seven dials that wait for the answer (`wait_until_answered`), with the options
   the application sends for manual and consult legs: busy, unavailable (480),
   carrier failure (503), declined (603), a ring-out, an answered call, and an
@@ -68,6 +76,7 @@ the drain.
 - **Contact header:** the user part is on the outbound INVITE and on the inbound 180 and 200.
 - **Inbound, answered at once:** 200 OK within a second (`skip_inbound_subscribe_wait`).
 - **Inbound, ringing tone, in sound:** the caller hears 425 Hz while alone in the room; the tone is gone within a second of the second leg arriving; from then on the caller hears that leg's far end and that far end hears the caller; the caller never hears itself. The tone is played once, for the inbound call only, and it stops because the other party arrived.
+- **Inbound, the recorded line between rings, in sound** (`inbound_wait_prompt`, here the line after 2 s of ringing and then after every 5 s): the recording is read once, at startup; the caller hears the line two seconds after the ringing began, all three seconds of it; then the ringing tone again; then the line again, five seconds later and not before; the second leg arrives in the middle of that playing, and the line is cut off there instead of being played out; the service's log counts one line played to its end; the second leg's far end hears neither the tone nor the line.
 - **Hang-up code:** `participant_left` carries `sip.statusCode` and `sip.status` with the carrier's code and wording for 486, 480, 503 and 603, and 408 with our own wording for a ring-out; an answered call carries none, and carries `lk.sip.answerTime`.
 - **Warm-transfer guard:** the muted consult leg does not subscribe to the customer and the control leg does; and in sound, the muted leg's far end never hears the customer's tone, while it does hear the control leg's, and the control leg's far end hears the customer.
 - **TCP:** every TCP call shares one connection; CANCEL and BYE travel over it.
