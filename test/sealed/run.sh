@@ -55,10 +55,10 @@ ignore_local_addr_in_sdp: true
 sip_contact_user: u0047test
 skip_inbound_subscribe_wait: true
 inbound_ringback_until_subscribed: true
-inbound_wait_prompt:
-  file: /prompts/wait-1600hz.ogg
+inbound_prompts:
+  dir: /prompts
   after: 2s
-  every: 5s
+  every: 20s
 logging:
   level: info
   json: true
@@ -104,15 +104,22 @@ run_py "$P-carrier" fake_carrier.py
 run_py "$P-carrier0" fake_carrier.py -e CARRIER_DELAY_MS=0
 docker run -d --name "$P-lk" --network "$NET" -v "$OUT/livekit.yaml:/livekit.yaml:ro" "$LIVEKIT_IMAGE" --config /livekit.yaml >/dev/null
 sleep 4
-# The recorded line of inbound_wait_prompt is a file in a mounted folder, as in
-# production: three seconds of a 1600 Hz tone here, so that it can be told from
-# the ringing tone and from every stand-in.
-docker run -d --name "$P-sip" --network "$NET" -v "$OUT/sip.yaml:/sip/config.yaml:ro" -v "$H/prompts:/prompts:ro" "$IMAGE" >/dev/null
+# The messages of inbound_prompts are files in a folder the application writes
+# and the image mounts read-only, as in production: one organisation's
+# subfolder, one file named by its SHA-256, written here as the application
+# writes it (three seconds of 1600 Hz, so that it can be told from the ringing
+# tone and from every stand-in). The driver names it to the calls.
+rm -rf "$OUT/prompts"
+mkdir -p "$OUT/prompts"
+PROMPT_FILE="$(docker run --rm --network none --user "$(id -u):$(id -g)" -v "$OUT/prompts:/prompts" -v "$H/tonelib.py:/tonelib.py:ro" \
+  "$PY" python /tonelib.py message /prompts org-seal-1)"
+echo "$PROMPT_FILE" > "$OUT/prompt-file.txt"
+docker run -d --name "$P-sip" --network "$NET" -v "$OUT/sip.yaml:/sip/config.yaml:ro" -v "$OUT/prompts:/prompts:ro" "$IMAGE" >/dev/null
 sleep 6
 
-echo "### placing test calls (about a minute and a half)"
+echo "### placing test calls (about three minutes)"
 docker run --rm --name "$P-driver" --network "$NET" \
-  -e LK_HOST="$P-lk" -e SIP_HOST="$P-sip" -e CARRIER_HOST="$P-carrier" \
+  -e LK_HOST="$P-lk" -e SIP_HOST="$P-sip" -e CARRIER_HOST="$P-carrier" -e PROMPT_FILE="$PROMPT_FILE" \
   -v "$H/drive.py:/x.py:ro" -v "$H/tonelib.py:/tonelib.py:ro" "$PY" python -u /x.py > "$OUT/driver.log" 2>&1 || echo "driver exit code $?" >> "$OUT/driver.log"
 sleep 2
 

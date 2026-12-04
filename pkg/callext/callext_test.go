@@ -48,6 +48,12 @@ func (f *innerRoom) Connect(context.Context, *config.Config, sip.RoomConfig) err
 }
 func (f *innerRoom) Subscribed() <-chan struct{} { return f.subscribed }
 func (f *innerRoom) Closed() <-chan struct{}     { return f.gone }
+
+// ClosedReason is what LiveKit's room reports once it is gone: here, that the
+// room was deleted.
+func (f *innerRoom) ClosedReason() livekit.DisconnectReason {
+	return livekit.DisconnectReason_ROOM_DELETED
+}
 func (f *innerRoom) Room() *lksdk.Room {
 	if !f.joined {
 		return nil
@@ -87,8 +93,7 @@ type leg struct {
 }
 
 // What a frame is, told by how loud it is: the ringing tone is played at half
-// of full scale, the recorded line of the tests (testdata/line-16k.ogg) at a
-// tenth.
+// of full scale, the message files the tests write (see toneWav) at a tenth.
 const (
 	toneFrame  = 't'
 	lineFrame  = 'l'
@@ -199,6 +204,14 @@ func (p *participant) Attributes() map[string]string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.echoed
+}
+
+// serve is the server changing the participant's attributes, as the
+// application's UpdateParticipant does: the SDK's copy is replaced.
+func (p *participant) serve(attrs map[string]string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.echoed = attrs
 }
 func (p *participant) sets() []map[string]string {
 	p.mu.Lock()

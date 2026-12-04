@@ -9,7 +9,13 @@
 
 package config
 
-import "time"
+import (
+	"fmt"
+	"path/filepath"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
 
 // TilbyderenConfig holds the fork-only keys. All default to upstream
 // behaviour when absent.
@@ -55,51 +61,105 @@ type TilbyderenConfig struct {
 	// See pkg/callext (room.WriteOutboundAudioTo).
 	InboundRingbackUntilSubscribed bool `yaml:"inbound_ringback_until_subscribed"`
 
-	// InboundWaitPrompt adds a recorded line to that ringing tone: the waiting
-	// caller hears who they have reached, between rings. Off when no file is
-	// named. See InboundWaitPromptConfig and pkg/callext (room.playWaiting).
-	InboundWaitPrompt InboundWaitPromptConfig `yaml:"inbound_wait_prompt"`
+	// InboundPrompts adds spoken messages to that ringing tone: the application
+	// names, for each call, a message file and what follows it. Off when no
+	// folder is named. See InboundPromptsConfig and pkg/callext (room.playWaiting).
+	InboundPrompts InboundPromptsConfig `yaml:"inbound_prompts"`
 
 	// EventStream writes every signaling event and every call record update
 	// of this node to a Redis stream. See pkg/eventsink. Off by default.
 	EventStream EventStreamConfig `yaml:"event_stream"`
 }
 
-// InboundWaitPromptConfig is a recorded line for the caller of an inbound call
-// that is waiting for someone to join its room. It belongs to the ringing tone
-// of InboundRingbackUntilSubscribed and is played only with it: the caller
-// hears the tone for After, the line, the tone for Every, the line again, and
-// so on, until someone is in the room or the call ends. Whoever joins cuts the
-// line off at once, as they cut the tone off.
+// InboundPromptsConfig is where the spoken messages for the caller of an
+// inbound call are, and when they are played. They belong to the ringing tone
+// of InboundRingbackUntilSubscribed and are played only with it.
 //
-// Like the tone, the line is written to the caller's SIP leg only. It is not
+// The application names the message of each call, and what follows it, in two
+// attributes of the caller's participant (pkg/callext, PromptFileAttr and
+// PromptThenAttr). The caller hears the tone for After and then the service
+// looks for them; while they are not there it looks again after every further
+// ring. With "wait" the caller hears the message, the tone for Every, the
+// message again, and so on, until someone is in the room or the call ends;
+// whoever joins cuts the message off at once, as they cut the tone off. With
+// "hangup" the caller hears the message once, and the call ends.
+//
+// Like the tone, a message is written to the caller's SIP leg only. It is not
 // published to the room, so the agent and the recordings never get it.
-type InboundWaitPromptConfig struct {
-	// File is the path of the recording: Ogg Vorbis, mono, 8 to 48 kHz (16 kHz
-	// is all a phone line carries), at most one minute and 1 MiB.
+type InboundPromptsConfig struct {
+	// Dir is the folder the application writes message files into, one
+	// subfolder per organisation, mounted read-only. It must be an absolute
+	// path. It need not exist when the service starts: a call whose message
+	// cannot be read gets the ringing tone alone (or, with "hangup", ends at
+	// once), and the log says why.
 	//
-	// The file is looked at for every call and read again when it has
-	// changed, so the recording is replaced by replacing the file, with no
-	// restart. Mount the FOLDER it is in, not the file: a container does not
-	// see a single mounted file being replaced.
-	//
-	// No file at the path means no line: callers hear the tone alone. That is
-	// the off switch. A file that cannot be used (not Ogg Vorbis, not mono,
-	// too long, too large) is reported as an error in the log, once, and
-	// callers hear the tone alone until it is replaced.
-	File string `yaml:"file"`
+	// Empty or absent means no messages: callers hear the ringing tone alone,
+	// as without this key.
+	Dir string `yaml:"dir"`
 
-	// After is how long the tone plays before the first line. Default 2s: the
-	// first ring (one second of tone) and one second of quiet.
+	// After is how long the tone plays before the service first looks for
+	// the application's instruction. Default 2s: the first ring (one second
+	// of tone) and one second of quiet.
 	//
-	// After and Every are written with a unit (2s, 20s). A bare number is
-	// refused when the config file is read, and the service does not start.
+	// After and Every are written with a unit (2s, 20s). A bare number, or a
+	// time outside its bounds, is refused when the config file is read, and
+	// the service does not start.
 	After time.Duration `yaml:"after"`
 
-	// Every is how long the tone plays between two lines. Default 20s: four
-	// rings. The tone starts over after each line, so a multiple of five
-	// seconds always ends in the quiet part of a ring.
+	// Every is how long the tone plays between two plays of a "wait" message.
+	// Default 20s: four rings. The tone starts over after each message, so a
+	// multiple of five seconds always ends in the quiet part of a ring.
 	Every time.Duration `yaml:"every"`
+}
+
+const (
+	// DefaultInboundPromptAfter and DefaultInboundPromptEvery are what After
+	// and Every are when the key leaves them out.
+	DefaultInboundPromptAfter = 2 * time.Second
+	DefaultInboundPromptEvery = 20 * time.Second
+
+	// The bounds of After and Every. After must leave the application time to
+	// name the message, and a caller must not wait a minute for a first word.
+	// Every shorter than one ring would play the message back to back.
+	minInboundPromptAfter = 500 * time.Millisecond
+	maxInboundPromptAfter = time.Minute
+	minInboundPromptEvery = 5 * time.Second
+	maxInboundPromptEvery = 10 * time.Minute
+)
+
+// UnmarshalYAML reads the key, fills in the times it leaves out, and refuses
+// what the service could not work with, so that a mistake stops the service
+// at startup instead of showing up in a caller's ear.
+func (c *InboundPromptsConfig) UnmarshalYAML(node *yaml.Node) error {
+	var raw struct {
+		Dir   string         `yaml:"dir"`
+		After *time.Duration `yaml:"after"`
+		Every *time.Duration `yaml:"every"`
+	}
+	if err := node.Decode(&raw); err != nil {
+		return fmt.Errorf("inbound_prompts: %w", err)
+	}
+	out := InboundPromptsConfig{Dir: raw.Dir, After: DefaultInboundPromptAfter, Every: DefaultInboundPromptEvery}
+	if out.Dir != "" {
+		if !filepath.IsAbs(out.Dir) {
+			return fmt.Errorf("inbound_prompts: dir %q is not an absolute path", out.Dir)
+		}
+		out.Dir = filepath.Clean(out.Dir)
+	}
+	if raw.After != nil {
+		if *raw.After < minInboundPromptAfter || *raw.After > maxInboundPromptAfter {
+			return fmt.Errorf("inbound_prompts: after is %s, it must be %s to %s", *raw.After, minInboundPromptAfter, maxInboundPromptAfter)
+		}
+		out.After = *raw.After
+	}
+	if raw.Every != nil {
+		if *raw.Every < minInboundPromptEvery || *raw.Every > maxInboundPromptEvery {
+			return fmt.Errorf("inbound_prompts: every is %s, it must be %s to %s", *raw.Every, minInboundPromptEvery, maxInboundPromptEvery)
+		}
+		out.Every = *raw.Every
+	}
+	*c = out
+	return nil
 }
 
 // OutboundRegistration tells LK-SIP to keep an active SIP REGISTER

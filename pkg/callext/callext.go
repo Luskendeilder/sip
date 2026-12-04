@@ -16,9 +16,10 @@
 //     without waiting for someone in the room to listen (see Subscribed);
 //   - inbound_ringback_until_subscribed: the caller of such a call hears a
 //     ringing tone until someone is in the room (see WriteOutboundAudioTo);
-//   - inbound_wait_prompt: between rings that caller also hears a recorded
-//     line, read from a file that can be replaced while the service runs (see
-//     playWaiting and waitPrompt);
+//   - inbound_prompts: that caller also hears the message the application
+//     names for the call in two attributes of the caller's participant,
+//     between rings ("wait") or once before the call ends ("hangup"); see
+//     playWaiting, Closed and prompts;
 //   - always: an outbound leg that ended on a SIP final response leaves that
 //     response as participant attributes before it leaves the room (see
 //     CloseWithReason);
@@ -55,10 +56,10 @@ const (
 
 // Extensions holds the calls in progress and hands out the two plug-ins.
 type Extensions struct {
-	conf   *config.Config
-	log    logger.Logger
-	sink   *eventsink.Sink // nil when the event stream is off
-	prompt *waitPrompt     // nil when inbound_wait_prompt names no file
+	conf    *config.Config
+	log     logger.Logger
+	sink    *eventsink.Sink // nil when the event stream is off
+	prompts *prompts        // nil when inbound_prompts names no folder
 
 	mu        sync.Mutex
 	calls     map[string]*call // by LiveKit SIP call id, from creation until sip.call.ended
@@ -74,7 +75,7 @@ func New(conf *config.Config, log logger.Logger, sink *eventsink.Sink) *Extensio
 		conf:      conf,
 		log:       log,
 		sink:      sink,
-		prompt:    newWaitPrompt(conf.InboundWaitPrompt, conf.InboundRingbackUntilSubscribed, log),
+		prompts:   newPrompts(conf.InboundPrompts, conf.InboundRingbackUntilSubscribed, log),
 		calls:     make(map[string]*call),
 		lastSweep: time.Now(),
 	}

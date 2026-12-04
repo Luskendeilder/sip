@@ -3,16 +3,15 @@ package callext
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"math"
 	"os"
-	"sync"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
-
-	"github.com/jfreymuth/oggvorbis"
 
 	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/protocol/logger"
@@ -21,215 +20,266 @@ import (
 )
 
 const (
-	// Defaults of inbound_wait_prompt: the first line after the first ring,
-	// then one line after every four rings.
-	defaultPromptAfter = 2 * time.Second
-	defaultPromptEvery = 20 * time.Second
+	// PromptFileAttr and PromptThenAttr are the participant attributes in which
+	// the application tells the service what the caller of an inbound call
+	// hears: which message file (relative to inbound_prompts.dir), and what
+	// follows it ("wait" or "hangup"). The application sets them on the
+	// caller's own participant shortly after the call arrives. Both names are
+	// byte-identical with the application's (apps/server/src/voice/config/
+	// constants.ts in tilbyderen-web-enkel).
+	PromptFileAttr = "tilbyderen.prompt_file"
+	PromptThenAttr = "tilbyderen.prompt_then"
 
-	// What a recording may be. A spoken line of ten seconds is about 60 kB.
-	// Its length is bounded as well as its size, because a Vorbis file can
-	// hold hours of silence in a few bytes.
-	maxPromptFile = 1 << 20
-	maxPromptLine = time.Minute
+	// The two things that can follow a message.
+	promptThenWait   = "wait"
+	promptThenHangup = "hangup"
+
+	// ringCycle is one ring of the ETSI ringing tone: one second of tone and
+	// four of quiet. While no instruction has come, the service looks again
+	// after every further ring, so that the caller always hears whole rings.
+	ringCycle = 5 * time.Second
+
+	// The one format a message file has, exactly as the application writes it
+	// (promptWavHeader in apps/server/src/data/inboundLine.ts): a 44-byte
+	// header, then 16-bit samples, mono, 16 kHz.
+	promptHeaderBytes = 44
+	promptRate        = 16000
+
+	// The application counts a message's length in samples (inspectPromptWav
+	// in apps/server/src/data/inboundLine.ts) and takes one to sixty seconds
+	// of them: 16,000 to 960,000 samples, so a file of at most 1,920,044
+	// bytes.
+	minPromptSamples = promptRate
+	maxPromptSamples = 60 * promptRate
+	maxPromptFile    = promptHeaderBytes + maxPromptSamples*2
+
+	// The resampler is asked only for rates it is known to take (see
+	// cutFrames).
 	minPromptRate = 8000
 	maxPromptRate = 48000
 )
 
-// waitPrompt is the recorded line of inbound_wait_prompt: what a waiting
-// caller hears between rings (see room.playWaiting).
-//
-// The recording is a file, so that it can be replaced, or taken away, while
-// the service runs: every call looks at the file and reads it again when it
-// has changed. No file means no line. A file that cannot be used is reported
-// once and means no line either, until it changes.
-type waitPrompt struct {
-	file         string
+// promptFilePattern is what PromptFileAttr must hold: an organisation id and
+// the SHA-256 of the file, in lowercase hex. It leaves no room for a separator
+// of its own or for "..", and the reader checks the joined path all the same.
+var promptFilePattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}/[0-9a-f]{64}\.wav$`)
+
+// instruction is what the application said about one call: the message file,
+// relative to the folder, and whether the call ends after it.
+type instruction struct {
+	file   string
+	hangup bool
+}
+
+// parseInstruction reads the two attributes. A call has no instruction until
+// both are there and valid; why says what is wrong with them, by their shape
+// and never by their value, and is empty when neither is set.
+func parseInstruction(attrs map[string]string) (in instruction, ok bool, why string) {
+	file, hasFile := attrs[PromptFileAttr]
+	then, hasThen := attrs[PromptThenAttr]
+	var faults []string
+	switch {
+	case !hasFile && !hasThen:
+		return instruction{}, false, ""
+	case !hasFile:
+		faults = append(faults, PromptFileAttr+" is not set")
+	case !promptFilePattern.MatchString(file):
+		faults = append(faults, fmt.Sprintf("%s is not <organisation id>/<64 lowercase hex>.wav (%d bytes)", PromptFileAttr, len(file)))
+	}
+	switch {
+	case !hasThen:
+		faults = append(faults, PromptThenAttr+" is not set")
+	case then != promptThenWait && then != promptThenHangup:
+		faults = append(faults, fmt.Sprintf("%s is neither %q nor %q (%d bytes)", PromptThenAttr, promptThenWait, promptThenHangup, len(then)))
+	}
+	if len(faults) > 0 {
+		return instruction{}, false, strings.Join(faults, "; ")
+	}
+	return instruction{file: file, hangup: then == promptThenHangup}, true, ""
+}
+
+// prompts is the inbound_prompts key at work: where the message files are and
+// when they are played (see room.playWaiting).
+type prompts struct {
+	dir          string
 	after, every time.Duration
+	again        time.Duration // how long the tone plays between two looks for an instruction
 	log          logger.Logger
 
-	mu     sync.Mutex
-	seen   promptFile                 // what the last look at the file found
-	line   msdk.PCM16Sample           // the recording, mono; nil when there is none to play
-	rate   int                        // the sample rate of line
-	frames map[int][]msdk.PCM16Sample // line as 20 ms frames, by the sample rate of the leg that asked
+	// read reads a message file. A field so that a test can stand in for a
+	// slow disk.
+	read func(path string) (msdk.PCM16Sample, error)
 }
 
-// promptFile is what a look at the file found: the file, or why there is none
-// to read.
-type promptFile struct {
-	info os.FileInfo
-	why  string
-}
-
-// same reports whether two looks found the same file. A file moved into place
-// is another file even at the same size and time.
-func (f promptFile) same(g promptFile) bool {
-	if f.info == nil || g.info == nil {
-		return f.info == nil && g.info == nil && f.why == g.why
-	}
-	return os.SameFile(f.info, g.info) && f.info.Size() == g.info.Size() && f.info.ModTime().Equal(g.info.ModTime())
-}
-
-// newWaitPrompt returns nil when no file is named: the prompt is off.
-func newWaitPrompt(conf config.InboundWaitPromptConfig, ringback bool, log logger.Logger) *waitPrompt {
-	if conf.File == "" {
+// newPrompts returns nil when no folder is named, or when there is no ringing
+// tone for the messages to go with: the messages are off.
+func newPrompts(conf config.InboundPromptsConfig, ringback bool, log logger.Logger) *prompts {
+	if conf.Dir == "" {
 		return nil
 	}
-	p := &waitPrompt{file: conf.File, after: conf.After, every: conf.Every, log: log}
-	if p.after <= 0 {
-		p.after = defaultPromptAfter
-	}
-	if p.every <= 0 {
-		p.every = defaultPromptEvery
-	}
 	if !ringback {
-		log.Warnw("inbound wait prompt: inbound_ringback_until_subscribed is off, so the line is never played", nil,
-			"file", p.file)
+		log.Warnw("inbound prompts: inbound_ringback_until_subscribed is off, so no message is ever played", nil,
+			"dir", conf.Dir)
+		return nil
 	}
-	// Look at the file now, so that the log says at startup what callers will hear.
-	p.look(0)
+	p := &prompts{dir: conf.Dir, after: conf.After, every: conf.Every, again: ringCycle, log: log, read: readPrompt}
+	// The folder need not be there yet: the application makes it when it
+	// stores the first message. Say so now, so that a mount that is missing
+	// is seen at startup and not first in a caller's call.
+	if info, err := os.Stat(p.dir); err != nil || !info.IsDir() {
+		log.Warnw("inbound prompts: the folder is not there (yet); until it is, every call's message is refused", err,
+			"dir", p.dir)
+	} else {
+		log.Infow("inbound prompts: on", "dir", p.dir, "afterMs", p.after.Milliseconds(), "everyMs", p.every.Milliseconds())
+	}
 	return p
 }
 
-// framesFor returns the line as 20 ms frames at the sample rate of a leg, or
-// nil when there is no line to play. The frames are shared between calls and
-// must not be written to.
+// path is where a message file named by an instruction is. A name that leads
+// outside the folder is refused, whatever the pattern already excludes.
+func (p *prompts) path(rel string) (string, error) {
+	path := filepath.Join(p.dir, filepath.FromSlash(rel))
+	inside, err := filepath.Rel(p.dir, path)
+	if err != nil || inside == "." || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
+		return "", errors.New("the file is not inside the folder")
+	}
+	return path, nil
+}
+
+// load returns a message as 20 ms frames at the sample rate of a leg.
 //
-// The file is looked at on a goroutine of its own, and framesFor gives up, with
-// no line, when ctx ends first. Whoever ends a caller's wait holds the call's
-// lock until the player has returned, and must never wait for a disk or a
-// decoder.
-func (p *waitPrompt) framesFor(ctx context.Context, rate int) []msdk.PCM16Sample {
-	if p == nil {
-		return nil
+// The file is read and fitted to the leg on a goroutine of its own, and load
+// gives up, with ctx's error, when ctx ends first. Whoever ends a caller's
+// wait holds the call's lock until the player has returned, and must never
+// wait for a disk or a resampler. The goroutine ends on its own: the read is
+// bounded, and its result goes to a buffered channel nobody needs to take.
+func (p *prompts) load(ctx context.Context, rel string, rate int) ([]msdk.PCM16Sample, error) {
+	type result struct {
+		frames []msdk.PCM16Sample
+		err    error
 	}
-	found := make(chan []msdk.PCM16Sample, 1)
-	go func() { found <- p.look(rate) }()
-	select {
-	case frames := <-found:
-		return frames
-	case <-ctx.Done():
-		return nil
-	}
-}
-
-// look is framesFor without the way out. A rate of 0 only looks at the file.
-func (p *waitPrompt) look(rate int) []msdk.PCM16Sample {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.lookLocked()
-	if p.line == nil || rate <= 0 {
-		return nil
-	}
-	if frames, ok := p.frames[rate]; ok {
-		return frames
-	}
-	frames, err := cutFrames(p.line, p.rate, rate)
-	if err != nil {
-		p.log.Errorw("inbound wait prompt: cannot fit the recording to this call, callers hear the ringing tone only", err,
-			"file", p.file, "sampleRate", rate)
-	}
-	p.frames[rate] = frames // kept also when it failed: one report is enough
-	return frames
-}
-
-// lookLocked reads the file again if it is not the one last looked at.
-func (p *waitPrompt) lookLocked() {
-	info, err := os.Stat(p.file)
-	now := promptFile{info: info}
-	if err != nil {
-		now = promptFile{why: err.Error()}
-	}
-	if now.same(p.seen) {
-		return
-	}
-	p.seen = now
-	p.line, p.rate, p.frames = nil, 0, make(map[int][]msdk.PCM16Sample)
-
-	if errors.Is(err, fs.ErrNotExist) {
-		p.log.Infow("inbound wait prompt: no file, callers hear the ringing tone only", "file", p.file)
-		return
-	}
-	var (
-		line msdk.PCM16Sample
-		rate int
-	)
-	if err == nil {
-		line, rate, err = readLine(p.file)
-	}
-	if err != nil {
-		p.log.Errorw("inbound wait prompt: cannot use the file, callers hear the ringing tone only", err, "file", p.file)
-		return
-	}
-	p.line, p.rate = line, rate
-	p.log.Infow("inbound wait prompt: loaded", "file", p.file, "sampleRate", rate, "ms", len(line)*1000/rate,
-		"afterMs", p.after.Milliseconds(), "everyMs", p.every.Milliseconds())
-}
-
-// readLine reads a mono Ogg Vorbis recording as 16-bit samples.
-//
-// What the decoder may hand back is bounded before it is asked for anything,
-// and it is asked a second at a time: a file must not be able to make the
-// service allocate without end. A decoder that is handed a damaged file may
-// also panic. Either must cost the line, never the service and the calls it
-// carries.
-func readLine(path string) (line msdk.PCM16Sample, rate int, err error) {
-	defer func() {
-		if v := recover(); v != nil {
-			line, rate, err = nil, 0, fmt.Errorf("reading the recording failed: %v", v)
+	done := make(chan result, 1)
+	go func() {
+		path, err := p.path(rel)
+		if err != nil {
+			done <- result{err: err}
+			return
 		}
+		line, err := p.read(path)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		frames, err := cutFrames(line, promptRate, rate)
+		done <- result{frames: frames, err: err}
 	}()
+	select {
+	case res := <-done:
+		return res.frames, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// readPrompt reads a message file and returns its samples. It takes exactly
+// the file the application writes, and refuses anything else for a reason it
+// names: the service reads the samples straight after byte 44, so a file that
+// only resembles one would be played as noise.
+//
+// The size is looked at before anything is read, and no more than the largest
+// file the application writes is ever read, whatever the file grows to
+// meanwhile.
+func readPrompt(path string) (msdk.PCM16Sample, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if info.Size() > maxPromptFile {
+		return nil, fmt.Errorf("the file is %d bytes, more than the %d of a message of sixty seconds", info.Size(), maxPromptFile)
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, maxPromptFile+1))
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
+	return decodePrompt(data)
+}
+
+// decodePrompt checks a message file's bytes and returns its samples.
+func decodePrompt(data []byte) (msdk.PCM16Sample, error) {
 	if len(data) > maxPromptFile {
-		return nil, 0, fmt.Errorf("the file is larger than %d bytes", maxPromptFile)
+		return nil, fmt.Errorf("the file is more than %d bytes", maxPromptFile)
 	}
-	dec, err := oggvorbis.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, 0, fmt.Errorf("not a readable Ogg Vorbis recording: %w", err)
+	if len(data) < promptHeaderBytes {
+		return nil, fmt.Errorf("the file is %d bytes, shorter than the %d-byte header", len(data), promptHeaderBytes)
 	}
-	if dec.Channels() != 1 {
-		return nil, 0, fmt.Errorf("the recording has %d channels, it must be mono", dec.Channels())
+	le := binary.LittleEndian
+	switch {
+	case string(data[0:4]) != "RIFF" || string(data[8:12]) != "WAVE":
+		return nil, errors.New("not a RIFF/WAVE file")
+	case string(data[12:16]) != "fmt " || le.Uint32(data[16:]) != 16:
+		return nil, errors.New("the format chunk is not the 16 bytes of plain PCM")
+	case le.Uint16(data[20:]) != 1:
+		return nil, fmt.Errorf("the format is %d, not PCM (1)", le.Uint16(data[20:]))
+	case le.Uint16(data[22:]) != 1:
+		return nil, fmt.Errorf("%d channels, a message is mono", le.Uint16(data[22:]))
+	case le.Uint32(data[24:]) != promptRate:
+		return nil, fmt.Errorf("%d Hz, a message is %d Hz", le.Uint32(data[24:]), promptRate)
+	case le.Uint16(data[34:]) != 16:
+		return nil, fmt.Errorf("%d bits a sample, a message has 16", le.Uint16(data[34:]))
+	case string(data[36:40]) != "data":
+		return nil, errors.New("the samples do not follow the 44-byte header")
 	}
-	rate = dec.SampleRate()
-	if rate < minPromptRate || rate > maxPromptRate {
-		return nil, 0, fmt.Errorf("the recording's sample rate is %d Hz, it must be %d to %d Hz", rate, minPromptRate, maxPromptRate)
+	dataBytes := len(data) - promptHeaderBytes
+	if said := le.Uint32(data[40:]); int64(said) != int64(dataBytes) {
+		return nil, fmt.Errorf("the header says %d bytes of samples, the file holds %d", said, dataBytes)
 	}
-	longest := rate * int(maxPromptLine/time.Second)
-	tooLong := fmt.Errorf("the recording is longer than %s", maxPromptLine)
-	if dec.Length() > int64(longest) {
-		return nil, 0, tooLong // by the file's own account: nothing is decoded
+	if dataBytes%2 != 0 {
+		return nil, fmt.Errorf("%d bytes of samples is not a whole number of 16-bit samples", dataBytes)
 	}
-	second := make([]float32, rate)
-	for {
-		n, err := dec.Read(second)
-		for _, v := range second[:n] {
-			line = append(line, int16(max(-1, min(1, v))*math.MaxInt16))
-		}
-		if len(line) > longest {
-			return nil, 0, tooLong // whatever the file said of itself
-		}
-		if err == io.EOF {
-			break
-		}
-		if err == nil && n == 0 {
-			err = io.ErrNoProgress
-		}
-		if err != nil {
-			return nil, 0, fmt.Errorf("not a readable Ogg Vorbis recording: %w", err)
-		}
+	if !bytes.Equal(data[:promptHeaderBytes], promptHeader(dataBytes)) {
+		return nil, errors.New("the header is not the one the application writes (its sizes or byte rate differ)")
 	}
-	if len(line) == 0 {
-		return nil, 0, errors.New("the recording is empty")
+	samples := dataBytes / 2
+	if samples < minPromptSamples {
+		return nil, fmt.Errorf("the message has %d samples, less than the %d of one second", samples, minPromptSamples)
 	}
-	return line, rate, nil
+	if samples > maxPromptSamples {
+		return nil, fmt.Errorf("the message has %d samples, more than the %d of sixty seconds", samples, maxPromptSamples)
+	}
+	line := make(msdk.PCM16Sample, samples)
+	for i := range line {
+		line[i] = int16(le.Uint16(data[promptHeaderBytes+2*i:]))
+	}
+	return line, nil
+}
+
+// promptHeader is the header of a message file that holds dataBytes bytes of
+// samples, byte for byte as the application writes it.
+func promptHeader(dataBytes int) []byte {
+	h := make([]byte, promptHeaderBytes)
+	le := binary.LittleEndian
+	copy(h[0:], "RIFF")
+	le.PutUint32(h[4:], uint32(36+dataBytes))
+	copy(h[8:], "WAVE")
+	copy(h[12:], "fmt ")
+	le.PutUint32(h[16:], 16)           // the fmt chunk's length
+	le.PutUint16(h[20:], 1)            // PCM
+	le.PutUint16(h[22:], 1)            // mono
+	le.PutUint32(h[24:], promptRate)   // samples a second
+	le.PutUint32(h[28:], promptRate*2) // bytes a second
+	le.PutUint16(h[32:], 2)            // bytes a sample
+	le.PutUint16(h[34:], 16)           // bits a sample
+	copy(h[36:], "data")
+	le.PutUint32(h[40:], uint32(dataBytes))
+	return h
 }
 
 // cutFrames resamples the line to the rate of a leg and cuts it into 20 ms
@@ -239,7 +289,7 @@ func readLine(path string) (line msdk.PCM16Sample, rate int, err error) {
 // be made for a pair of rates does not return an error: it takes the process
 // down (media-sdk frees soxr's static error text), and no recover stops that.
 // What recover does stop is the panic with which the resampler reports an
-// error in the middle of its work; see readLine.
+// error in the middle of its work.
 func cutFrames(line msdk.PCM16Sample, lineRate, rate int) (frames []msdk.PCM16Sample, err error) {
 	defer func() {
 		if v := recover(); v != nil {

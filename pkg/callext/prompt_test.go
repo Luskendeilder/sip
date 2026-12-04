@@ -3,16 +3,19 @@ package callext
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
+	"encoding/hex"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/jfreymuth/oggvorbis"
 	"github.com/stretchr/testify/require"
 
 	msdk "github.com/livekit/media-sdk"
@@ -23,348 +26,651 @@ import (
 	"github.com/livekit/sip/pkg/sip"
 )
 
-// The recordings of these tests, made with ffmpeg:
-//
-//	ffmpeg -f lavfi -i "sine=frequency=440:duration=0.3:sample_rate=16000" -af volume=0.8 -ac 1 -c:a libvorbis -q:a 4 line-16k.ogg
-//	ffmpeg -f lavfi -i "sine=frequency=440:duration=0.1:sample_rate=16000" -ac 2 -c:a libvorbis stereo.ogg
-//	ffmpeg -f lavfi -i "sine=frequency=440:duration=0.1:sample_rate=96000" -ac 1 -c:a libvorbis 96k.ogg
-//	ffmpeg -f lavfi -i "anullsrc=r=8000:cl=mono" -t 61 -c:a libvorbis -q:a 0 over-a-minute.ogg
-//
-// line-16k.ogg is 0.3 s (15 frames) of a tone at a tenth of full scale, far
-// quieter than the ringing tone, which is how the leg of these tests tells the
-// two apart. over-a-minute.ogg is 61 s of silence in 8 kB.
+// The tests write their message files themselves. A message of these tests is
+// one second (50 frames) of 440 Hz at a tenth of full scale, far quieter than
+// the ringing tone, which is how the leg of these tests tells the two apart.
 const (
-	lineFile   = "testdata/line-16k.ogg"
-	stereoFile = "testdata/stereo.ogg"
-	fastFile   = "testdata/96k.ogg"
-	longFile   = "testdata/over-a-minute.ogg"
-	lineFrames = 15
+	testOrg     = "org-test-1"
+	lineFrames  = 50
+	lineSeconds = 1.0
 )
 
-// withPrompt is the production settings plus a wait prompt whose file does not
-// exist yet.
-func withPrompt(t *testing.T, after, every time.Duration) (*config.Config, string) {
-	t.Helper()
-	conf := bothOn()
-	path := filepath.Join(t.TempDir(), "inbound-wait.ogg")
-	conf.InboundWaitPrompt = config.InboundWaitPromptConfig{File: path, After: after, Every: every}
-	return conf, path
+// wavHeader is the 44-byte header of a message file, field by field, so that
+// a test can get any one of them wrong. canonicalHeader fills it in exactly as
+// the application does (promptWavHeader in apps/server/src/data/inboundLine.ts
+// in tilbyderen-web-enkel).
+type wavHeader struct {
+	Riff     [4]byte
+	RiffSize uint32
+	Wave     [4]byte
+	Fmt      [4]byte
+	FmtSize  uint32
+	Format   uint16
+	Channels uint16
+	Rate     uint32
+	ByteRate uint32
+	Align    uint16
+	Bits     uint16
+	Data     [4]byte
+	DataSize uint32
 }
 
-// put replaces the recording the way an operator should: a complete file moved
-// into place.
-func put(t *testing.T, path string, data []byte) {
-	t.Helper()
-	tmp := path + ".new"
-	require.NoError(t, os.WriteFile(tmp, data, 0o644))
-	require.NoError(t, os.Rename(tmp, path))
+func canonicalHeader(dataBytes int) wavHeader {
+	return wavHeader{
+		Riff: [4]byte{'R', 'I', 'F', 'F'}, RiffSize: uint32(36 + dataBytes), Wave: [4]byte{'W', 'A', 'V', 'E'},
+		Fmt: [4]byte{'f', 'm', 't', ' '}, FmtSize: 16, Format: 1, Channels: 1, Rate: 16000, ByteRate: 32000,
+		Align: 2, Bits: 16, Data: [4]byte{'d', 'a', 't', 'a'}, DataSize: uint32(dataBytes),
+	}
 }
 
-func fixture(t *testing.T, name string) []byte {
-	t.Helper()
-	data, err := os.ReadFile(name)
-	require.NoError(t, err)
+// file is the header followed by data.
+func (h wavHeader) file(data []byte) []byte {
+	var buf bytes.Buffer
+	if err := binary.Write(&buf, binary.LittleEndian, h); err != nil {
+		panic(err)
+	}
+	buf.Write(data)
+	return buf.Bytes()
+}
+
+// toneSamples is n samples of 440 Hz at 16 kHz and a tenth of full scale, as
+// little-endian 16-bit bytes.
+func toneSamples(n int) []byte {
+	data := make([]byte, 2*n)
+	for i := range n {
+		v := int16(math.MaxInt16 / 10 * math.Sin(2*math.Pi*440*float64(i)/16000))
+		binary.LittleEndian.PutUint16(data[2*i:], uint16(v))
+	}
 	return data
 }
 
-// startWait answers one inbound call on ext and leaves its caller waiting.
-func startWait(t *testing.T, ext *Extensions, conf *config.Config, id string, rate int) (*room, *leg) {
+// toneWav is a good message file of the given length.
+func toneWav(seconds float64) []byte {
+	data := toneSamples(int(seconds * 16000))
+	return canonicalHeader(len(data)).file(data)
+}
+
+// store puts a message file where the application would, under the hash of
+// its bytes, and returns its name relative to the folder.
+func store(t *testing.T, dir string, file []byte) string {
+	t.Helper()
+	sum := sha256.Sum256(file)
+	rel := testOrg + "/" + hex.EncodeToString(sum[:]) + ".wav"
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, testOrg), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), file, 0o644))
+	return rel
+}
+
+// says is the instruction the application sets on the caller's participant.
+func says(file, then string) map[string]string {
+	return map[string]string{PromptFileAttr: file, PromptThenAttr: then}
+}
+
+// missing is a well-formed name of a file that is not there.
+var missing = testOrg + "/" + strings.Repeat("0", 64) + ".wav"
+
+// withPrompts is the production settings plus a messages folder, empty yet.
+func withPrompts(t *testing.T, after, every time.Duration) (*config.Config, string) {
+	t.Helper()
+	conf := bothOn()
+	dir := t.TempDir()
+	conf.InboundPrompts = config.InboundPromptsConfig{Dir: dir, After: after, Every: every}
+	return conf, dir
+}
+
+// newExt is New with the look for an instruction repeated every `again`
+// instead of every five-second ring.
+func newExt(t *testing.T, conf *config.Config, again time.Duration) *Extensions {
+	t.Helper()
+	ext := New(conf, logger.GetLogger(), nil)
+	require.NotNil(t, ext.prompts)
+	ext.prompts.again = again
+	return ext
+}
+
+// startCall answers one inbound call on ext, with p as the call's own
+// participant, and leaves its caller waiting. It asks for Closed right after
+// Connect, as LiveKit's inbound call does.
+func startCall(t *testing.T, ext *Extensions, conf *config.Config, id string, rate int, p *participant) (*room, *innerRoom, *leg, <-chan struct{}) {
 	t.Helper()
 	ext.StateHandler(&recorder{}, info(id, livekit.SIPCallDirection_SCD_INBOUND))
-	r := newRoom(ext, newInnerRoom(), logger.GetLogger())
+	inner := newInnerRoom()
+	r := newRoom(ext, inner, logger.GetLogger())
+	r.participant = func() attributes { return p }
 	require.NoError(t, r.Connect(context.Background(), conf, sip.RoomConfig{
 		Participant: sip.ParticipantConfig{Attributes: map[string]string{livekit.AttrSIPCallID: id}},
 	}))
+	closed := r.Closed()
 	require.True(t, ready(r.Subscribed()))
 	l := &leg{rate: rate}
 	require.Nil(t, r.WriteOutboundAudioTo(l))
-	return r, l
+	return r, inner, l, closed
 }
 
-// waitOnce answers one inbound call on ext, lets its caller wait for d, hangs
-// up, and returns what the caller's leg was given.
-func waitOnce(t *testing.T, ext *Extensions, conf *config.Config, id string, rate int, d time.Duration) *leg {
-	t.Helper()
-	r, l := startWait(t, ext, conf, id, rate)
-	time.Sleep(d)
-	require.NoError(t, r.Close())
-	return l
-}
-
-func TestWaitingCallerHearsTheLineBetweenRings(t *testing.T) {
-	conf, path := withPrompt(t, 100*time.Millisecond, 200*time.Millisecond)
-	put(t, path, fixture(t, lineFile))
-	_, _, r, inner := setup(t, conf, livekit.SIPCallDirection_SCD_INBOUND)
-	require.True(t, ready(r.Subscribed()))
-	l := &leg{}
-	require.Nil(t, r.WriteOutboundAudioTo(l))
-
-	// Tone for "after", the line, tone for "every", the line, tone again.
-	require.Eventually(t, func() bool { return len(l.runs()) >= 5 }, 5*time.Second, 10*time.Millisecond)
-	runs := l.runs()
-	require.Equal(t, "tltlt", string([]byte{runs[0].kind, runs[1].kind, runs[2].kind, runs[3].kind, runs[4].kind}))
-	require.InDelta(t, 5, runs[0].n, 2, "the first line comes after 100 ms of tone")
-	require.InDelta(t, lineFrames, runs[1].n, 2, "the whole line is played")
-	require.InDelta(t, 10, runs[2].n, 2, "the next line comes after 200 ms of tone")
-	require.InDelta(t, lineFrames, runs[3].n, 2)
-	require.Nil(t, inner.output(), "the room's mixer must not write to the leg meanwhile")
-
+// linesPlayed is how many times the message was played to its end, while the
+// caller still waits.
+func linesPlayed(r *room) int32 {
 	r.mu.Lock()
-	played := r.ring.lines.Load()
-	r.mu.Unlock()
-	require.EqualValues(t, 2, played, "two lines were played to their end")
-	require.NoError(t, r.Close())
-}
-
-func TestTheLineStopsTheMomentSomeoneIsThere(t *testing.T) {
-	conf, path := withPrompt(t, 60*time.Millisecond, time.Minute)
-	put(t, path, fixture(t, lineFile))
-	_, _, r, inner := setup(t, conf, livekit.SIPCallDirection_SCD_INBOUND)
-	require.True(t, ready(r.Subscribed()))
-	l := &leg{}
-	require.Nil(t, r.WriteOutboundAudioTo(l))
-	require.Eventually(t, func() bool { return l.count(lineFrame) >= 3 }, 2*time.Second, 2*time.Millisecond, "the line must have begun")
-
-	close(inner.subscribed) // an agent's track is being listened to, in the middle of the line
-	require.Eventually(t, func() bool { return inner.output() == msdk.PCM16Writer(l) }, time.Second, 2*time.Millisecond,
-		"the leg must go to the room once someone is there")
-	after := l.frames.Load()
-	time.Sleep(150 * time.Millisecond)
-	require.Equal(t, after, l.frames.Load(), "no frame of the line may follow the handover")
-	require.Less(t, l.count(lineFrame), lineFrames-2, "the line was cut off, not played out")
-	require.Zero(t, l.closes.Load())
-}
-
-func TestCloseWhileTheLinePlays(t *testing.T) {
-	conf, path := withPrompt(t, 60*time.Millisecond, time.Minute)
-	put(t, path, fixture(t, lineFile))
-	_, _, r, inner := setup(t, conf, livekit.SIPCallDirection_SCD_INBOUND)
-	require.True(t, ready(r.Subscribed()))
-	l := &leg{}
-	r.WriteOutboundAudioTo(l)
-	require.Eventually(t, func() bool { return l.count(lineFrame) >= 3 }, 2*time.Second, 2*time.Millisecond)
-
-	require.NoError(t, r.Close())
-	require.Same(t, l, inner.outAtClose, "the room must hold the leg's writer when it closes, so that it closes it")
-	after := l.frames.Load()
-	time.Sleep(150 * time.Millisecond)
-	require.Equal(t, after, l.frames.Load())
-}
-
-func TestNoLineWithoutAFile(t *testing.T) {
-	conf, _ := withPrompt(t, 60*time.Millisecond, 100*time.Millisecond)
-	ext := New(conf, logger.GetLogger(), nil)
-	l := waitOnce(t, ext, conf, "SCL_1", 8000, 400*time.Millisecond)
-	require.Zero(t, l.count(lineFrame), "no file at the path is the off switch")
-	require.Greater(t, l.count(toneFrame), 10, "and the caller hears the ringing tone as before")
-}
-
-// The recording is replaced, damaged and taken away while the service runs.
-// Each call hears what the file is at that moment, and a file that cannot be
-// used costs the line, never the tone.
-func TestTheRecordingIsReadAgainWhenItChanges(t *testing.T) {
-	conf, path := withPrompt(t, 60*time.Millisecond, time.Minute)
-	ext := New(conf, logger.GetLogger(), nil)
-	// Each caller waits for 0.3 s of sound, however long the file took to read.
-	hears := func(id string) (line, tone int) {
-		r, l := startWait(t, ext, conf, id, 8000)
-		require.Eventually(t, func() bool { return l.frames.Load() >= 15 }, 5*time.Second, 5*time.Millisecond)
-		require.NoError(t, r.Close())
-		return l.count(lineFrame), l.count(toneFrame)
+	defer r.mu.Unlock()
+	if r.ring == nil {
+		return -1
 	}
-
-	line, tone := hears("SCL_1")
-	require.Zero(t, line)
-	require.NotZero(t, tone)
-
-	put(t, path, fixture(t, lineFile))
-	line, _ = hears("SCL_2")
-	require.NotZero(t, line, "a recording put in place is played to the next caller")
-
-	put(t, path, []byte("this is not a recording"))
-	line, tone = hears("SCL_3")
-	require.Zero(t, line)
-	require.Greater(t, tone, 10, "a damaged file costs the line, not the tone")
-
-	put(t, path, fixture(t, stereoFile))
-	line, tone = hears("SCL_4")
-	require.Zero(t, line, "a recording must be mono")
-	require.Greater(t, tone, 10)
-
-	put(t, path, append(fixture(t, lineFile), make([]byte, maxPromptFile)...))
-	line, tone = hears("SCL_5")
-	require.Zero(t, line, "a file over the size limit is not read")
-	require.Greater(t, tone, 10)
-
-	put(t, path, fixture(t, longFile))
-	line, tone = hears("SCL_5b")
-	require.Zero(t, line, "nor is a recording of more than a minute")
-	require.Greater(t, tone, 10)
-
-	put(t, path, fixture(t, lineFile))
-	line, _ = hears("SCL_6")
-	require.NotZero(t, line, "and a good recording is played again")
-
-	require.NoError(t, os.Remove(path))
-	line, tone = hears("SCL_7")
-	require.Zero(t, line, "taking the file away switches the line off")
-	require.Greater(t, tone, 10)
+	return r.ring.lines.Load()
 }
 
-// The recording is 16 kHz. The writer a call hands over takes 48 kHz, the
-// room's rate, whatever the phone's codec is; the line is fitted to any rate
-// from 8 to 48 kHz all the same. Every frame the leg gets, tone or line, is
-// 20 ms at the leg's own rate.
-func TestTheLineIsPlayedAtTheLegsSampleRate(t *testing.T) {
-	for _, rate := range []int{8000, 16000, sip.RoomSampleRate} {
-		conf, path := withPrompt(t, 60*time.Millisecond, time.Minute)
-		put(t, path, fixture(t, lineFile))
-		ext := New(conf, logger.GetLogger(), nil)
-		l := waitOnce(t, ext, conf, "SCL_1", rate, 500*time.Millisecond)
-		require.InDelta(t, lineFrames, l.count(lineFrame), 2, "at %d Hz the line still lasts 0.3 s", rate)
-		require.Equal(t, []int{rate / 50}, l.frameSizes(), "at %d Hz", rate)
+// kinds is the leg's runs as a string of their kinds ("tlt").
+func kinds(runs []run) string {
+	var b strings.Builder
+	for _, r := range runs {
+		b.WriteByte(r.kind)
 	}
+	return b.String()
 }
 
-func TestWaitPromptSettings(t *testing.T) {
-	log := logger.GetLogger()
-	require.Nil(t, newWaitPrompt(config.InboundWaitPromptConfig{}, true, log), "no file named: the prompt is off")
-	ctx := context.Background()
-	require.Nil(t, (*waitPrompt)(nil).framesFor(ctx, 8000))
-
-	path := filepath.Join(t.TempDir(), "inbound-wait.ogg")
-	put(t, path, fixture(t, lineFile))
-	p := newWaitPrompt(config.InboundWaitPromptConfig{File: path}, true, log)
-	require.Equal(t, 2*time.Second, p.after, "by default the first line follows the first ring")
-	require.Equal(t, 20*time.Second, p.every, "and the next ones follow every four rings")
-
-	p = newWaitPrompt(config.InboundWaitPromptConfig{File: path, After: 3 * time.Second, Every: 30 * time.Second}, true, log)
-	require.Equal(t, 3*time.Second, p.after)
-	require.Equal(t, 30*time.Second, p.every)
-
-	frames := p.framesFor(ctx, 8000)
-	require.InDelta(t, lineFrames, len(frames), 1)
-	again := p.framesFor(ctx, 8000)
-	require.Same(t, &frames[0][0], &again[0][0], "an unchanged file is not read twice")
-
-	put(t, path, fixture(t, lineFile))
-	moved := p.framesFor(ctx, 8000)
-	require.NotSame(t, &frames[0][0], &moved[0][0], "a file moved into place is read, whatever its size and time")
+// ourGoroutines counts the goroutines that run code of a room or of a message
+// read.
+func ourGoroutines() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	count := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "callext.(*room)") || strings.Contains(g, "callext.(*prompts)") {
+			count++
+		}
+	}
+	return count
 }
 
-// A recording that is refused is refused for its own reason: that reason is
-// all the log gives whoever put the file there.
-func TestWhyARecordingIsRefused(t *testing.T) {
-	// A good recording with a megabyte of nothing after it: only its size is wrong.
-	padded := append(fixture(t, lineFile), make([]byte, maxPromptFile)...)
-	samples, _, err := oggvorbis.ReadAll(bytes.NewReader(padded))
-	require.NoError(t, err)
-	require.NotEmpty(t, samples)
+// noGoroutineLeft fails the test if a goroutine it started is still there at
+// its end: every way a wait ends must end the player, its watcher and what
+// Closed started.
+func noGoroutineLeft(t *testing.T) {
+	before := ourGoroutines()
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool { return ourGoroutines() <= before }, 2*time.Second, 10*time.Millisecond,
+			"a goroutine of the room was left behind")
+	})
+}
 
-	path := filepath.Join(t.TempDir(), "inbound-wait.ogg")
+func TestTheInstruction(t *testing.T) {
+	hash := strings.Repeat("ab", 32)
+	good := testOrg + "/" + hash + ".wav"
+	in, ok, why := parseInstruction(says(good, "wait"))
+	require.True(t, ok)
+	require.Empty(t, why)
+	require.Equal(t, instruction{file: good}, in)
+
+	in, ok, _ = parseInstruction(says("A-z-9/"+hash+".wav", "hangup"))
+	require.True(t, ok)
+	require.True(t, in.hangup)
+
+	_, ok, why = parseInstruction(map[string]string{"sip.callID": "SCL_1"})
+	require.False(t, ok)
+	require.Empty(t, why, "no instruction at all is not a fault: it may still come")
+
 	for _, c := range []struct {
-		name string
-		data []byte
-		why  string
+		name  string
+		attrs map[string]string
+		why   string
 	}{
-		{"not a recording", []byte("this is not a recording"), "not a readable Ogg Vorbis recording"},
-		{"an empty file", nil, "not a readable Ogg Vorbis recording"},
-		{"two channels", fixture(t, stereoFile), "it must be mono"},
-		{"96 kHz", fixture(t, fastFile), "sample rate is 96000 Hz"},
-		{"over the size limit", padded, "the file is larger than"},
-		{"over a minute", fixture(t, longFile), "longer than 1m0s"},
-		{"over a minute, and saying it is a second", sayingItIsShort(t, fixture(t, longFile)), "longer than 1m0s"},
+		{"the file alone", map[string]string{PromptFileAttr: good}, PromptThenAttr + " is not set"},
+		{"what follows alone", map[string]string{PromptThenAttr: "wait"}, PromptFileAttr + " is not set"},
+		{"an empty file", says("", "wait"), "(0 bytes)"},
+		{"upper-case hex", says(testOrg+"/"+strings.ToUpper(hash)+".wav", "wait"), "64 lowercase hex"},
+		{"63 hex digits", says(testOrg+"/"+hash[1:]+".wav", "wait"), "64 lowercase hex"},
+		{"65 hex digits", says(testOrg+"/"+hash+"a.wav", "wait"), "64 lowercase hex"},
+		{"no organisation", says(hash+".wav", "wait"), "64 lowercase hex"},
+		{"an organisation with an underscore", says("org_1/"+hash+".wav", "wait"), "64 lowercase hex"},
+		{"an organisation of 65 characters", says(strings.Repeat("a", 65)+"/"+hash+".wav", "wait"), "64 lowercase hex"},
+		{"a folder up", says("../"+hash+".wav", "wait"), "64 lowercase hex"},
+		{"a subfolder", says(testOrg+"/x/"+hash+".wav", "wait"), "64 lowercase hex"},
+		{"an absolute path", says("/"+testOrg+"/"+hash+".wav", "wait"), "64 lowercase hex"},
+		{"another extension", says(testOrg+"/"+hash+".WAV", "wait"), "64 lowercase hex"},
+		{"a plus sign and a space", says("+org one/"+hash+".wav", "wait"), "64 lowercase hex"},
+		{"neither wait nor hangup", says(good, "Hangup"), `neither "wait" nor "hangup" (6 bytes)`},
+		{"an empty then", says(good, ""), `neither "wait" nor "hangup" (0 bytes)`},
+		{"both wrong", says("x", "stop"), "; "},
 	} {
-		put(t, path, c.data)
-		line, rate, err := readLine(path)
-		require.ErrorContains(t, err, c.why, c.name)
-		require.Nil(t, line, c.name)
-		require.Zero(t, rate, c.name)
-	}
-	require.NoError(t, os.Remove(path))
-	_, _, err = readLine(path)
-	require.ErrorIs(t, err, fs.ErrNotExist)
-
-	line, rate, err := readLine(lineFile)
-	require.NoError(t, err)
-	require.Equal(t, 16000, rate)
-	require.InDelta(t, 16000*3/10, len(line), 16000/50, "0.3 s at 16 kHz")
-}
-
-// sayingItIsShort rewrites the last page of an Ogg file so that the file says
-// it ends after 8000 samples, which is where a decoder reads a file's length
-// from. What is in the file stays as long as it was.
-func sayingItIsShort(t *testing.T, ogg []byte) []byte {
-	t.Helper()
-	out := bytes.Clone(ogg)
-	last := bytes.LastIndex(out, []byte("OggS"))
-	require.Positive(t, last)
-	page := out[last:]
-	binary.LittleEndian.PutUint64(page[6:], 8000) // the position the stream ends at
-	binary.LittleEndian.PutUint32(page[22:], 0)
-	var crc uint32 // an Ogg page's checksum: polynomial 0x04c11db7, not reflected
-	for _, b := range page {
-		crc ^= uint32(b) << 24
-		for range 8 {
-			if crc&0x80000000 != 0 {
-				crc = crc<<1 ^ 0x04c11db7
-			} else {
-				crc <<= 1
+		_, ok, why := parseInstruction(c.attrs)
+		require.False(t, ok, c.name)
+		require.Contains(t, why, c.why, c.name)
+		for _, v := range c.attrs {
+			if len(v) > 2 {
+				require.NotContains(t, why, v, "%s: the log tells the shape, never the value", c.name)
 			}
 		}
 	}
-	binary.LittleEndian.PutUint32(page[22:], crc)
-
-	dec, err := oggvorbis.NewReader(bytes.NewReader(out))
-	require.NoError(t, err)
-	require.EqualValues(t, 8000, dec.Length(), "the decoder must take the file at its word")
-	return out
 }
 
-// The file is read on the way to the first ring. Whoever ends the wait holds
-// the call's lock until the player has returned, so a read that takes long (a
-// slow disk, a long recording) must not be what they wait for.
-func TestTheWaitEndsWhileTheRecordingIsBeingRead(t *testing.T) {
-	conf, path := withPrompt(t, 60*time.Millisecond, time.Minute)
-	put(t, path, fixture(t, lineFile))
-	ext, _, r, inner := setup(t, conf, livekit.SIPCallDirection_SCD_INBOUND)
-	require.True(t, ready(r.Subscribed()))
-
-	ext.prompt.mu.Lock() // this call's look at the file does not come back
-	letGo := sync.OnceFunc(ext.prompt.mu.Unlock)
-	defer letGo()
-	l := &leg{}
-	require.Nil(t, r.WriteOutboundAudioTo(l))
-	time.Sleep(50 * time.Millisecond)
-	require.Zero(t, l.frames.Load(), "the player is still waiting for the file")
-
-	close(inner.subscribed)
-	require.Eventually(t, func() bool { return inner.output() == msdk.PCM16Writer(l) }, time.Second, 2*time.Millisecond,
-		"the leg must go to the room at once, file or no file")
-	letGo()
-	time.Sleep(150 * time.Millisecond)
-	require.Zero(t, l.frames.Load(), "and the read that came back late plays nothing")
-}
-
-// Callers who wait at the same time, on legs of different rates, are played
-// the same reading of the recording.
-func TestCallersWaitingAtOnceAllHearTheLine(t *testing.T) {
-	conf, path := withPrompt(t, 60*time.Millisecond, time.Minute)
-	ext := New(conf, logger.GetLogger(), nil)
-	put(t, path, fixture(t, lineFile)) // put in place after startup: the first of these calls reads it
-	var (
-		rooms []*room
-		legs  []*leg
-	)
-	for i, rate := range []int{8000, 8000, 16000, sip.RoomSampleRate, sip.RoomSampleRate, 8000} {
-		r, l := startWait(t, ext, conf, fmt.Sprintf("SCL_%d", i), rate)
-		rooms, legs = append(rooms, r), append(legs, l)
+// Each file that is not exactly what the application writes is refused, for
+// its own reason: that reason is all the log gives whoever looks into it.
+func TestWhyAMessageFileIsRefused(t *testing.T) {
+	data := toneSamples(32000) // two seconds
+	withHeader := func(change func(*wavHeader)) []byte {
+		h := canonicalHeader(len(data))
+		change(&h)
+		return h.file(data)
 	}
+	// A fmt chunk of 17 bytes: a 45-byte header, with the samples one byte on.
+	longFmt := withHeader(func(h *wavHeader) { h.FmtSize = 17; h.RiffSize++ })
+	longFmt = append(longFmt[:36:36], append([]byte{0}, longFmt[36:]...)...)
+	odd := append(toneSamples(16000), 0)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "message.wav")
+	for _, c := range []struct {
+		name string
+		file []byte
+		why  string
+	}{
+		{"not a sound file", []byte("this is not a message"), "shorter than the 44-byte header"},
+		{"an empty file", nil, "shorter than the 44-byte header"},
+		{"not RIFF", withHeader(func(h *wavHeader) { h.Riff = [4]byte{'R', 'I', 'F', 'X'} }), "not a RIFF/WAVE file"},
+		{"a 45-byte header", longFmt, "not the 16 bytes of plain PCM"},
+		{"floating point", withHeader(func(h *wavHeader) { h.Format = 3 }), "the format is 3, not PCM"},
+		{"stereo", withHeader(func(h *wavHeader) { h.Channels = 2; h.ByteRate = 64000; h.Align = 4 }), "2 channels"},
+		{"8 kHz", withHeader(func(h *wavHeader) { h.Rate = 8000; h.ByteRate = 16000 }), "8000 Hz"},
+		{"24 bits", withHeader(func(h *wavHeader) { h.Bits = 24; h.ByteRate = 48000; h.Align = 3 }), "24 bits a sample"},
+		{"a header that says more samples", withHeader(func(h *wavHeader) { h.DataSize += 2 }), "the header says 64002 bytes of samples, the file holds 64000"},
+		{"a file cut short", toneWav(2)[:44+63000], "the header says 64000 bytes of samples, the file holds 63000"},
+		{"an odd number of bytes", canonicalHeader(len(odd)).file(odd), "not a whole number of 16-bit samples"},
+		{"a wrong RIFF size", withHeader(func(h *wavHeader) { h.RiffSize++ }), "not the one the application writes"},
+		{"a wrong byte rate", withHeader(func(h *wavHeader) { h.ByteRate = 16000 }), "not the one the application writes"},
+		{"a wrong block align", withHeader(func(h *wavHeader) { h.Align = 4 }), "not the one the application writes"},
+		{"half a second", toneWav(0.5), "has 8000 samples, less than the 16000 of one second"},
+		{"a second less a sample", canonicalHeader(2 * 15999).file(toneSamples(15999)), "has 15999 samples, less than the 16000"},
+		{"a minute and a sample", canonicalHeader(2 * 960001).file(toneSamples(960001)), "more than the 1920044"},
+		{"61 seconds", toneWav(61), "more than the 1920044"},
+	} {
+		require.NoError(t, os.WriteFile(path, c.file, 0o644), c.name)
+		line, err := readPrompt(path)
+		require.ErrorContains(t, err, c.why, c.name)
+		require.Nil(t, line, c.name)
+	}
+
+	// The shortest and the longest file the application takes: exactly one
+	// and exactly sixty seconds of samples.
+	for _, n := range []int{16000, 960000} {
+		require.NoError(t, os.WriteFile(path, canonicalHeader(2*n).file(toneSamples(n)), 0o644))
+		line, err := readPrompt(path)
+		require.NoError(t, err, "%d samples", n)
+		require.Len(t, line, n)
+	}
+
+	// The good file: its samples, as written.
+	require.NoError(t, os.WriteFile(path, toneWav(2), 0o644))
+	line, err := readPrompt(path)
+	require.NoError(t, err)
+	require.Len(t, line, 32000)
+	require.Equal(t, int16(binary.LittleEndian.Uint16(data[2*5:])), line[5])
+
+	_, err = readPrompt(filepath.Join(dir, "not-there.wav"))
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	_, err = readPrompt(dir)
+	require.ErrorContains(t, err, "not a regular file")
+}
+
+// A name that leads out of the folder is refused before anything is read,
+// whatever the instruction's pattern already rules out.
+func TestAMessageMustLieInsideTheFolder(t *testing.T) {
+	conf, dir := withPrompts(t, time.Second, 20*time.Second)
+	p := newPrompts(conf.InboundPrompts, true, logger.GetLogger())
+	outside := filepath.Join(filepath.Dir(dir), "outside.wav")
+	require.NoError(t, os.WriteFile(outside, toneWav(1), 0o644))
+	ctx := context.Background()
+	for _, rel := range []string{"../outside.wav", testOrg + "/../../outside.wav", testOrg + "/..", "."} {
+		frames, err := p.load(ctx, rel, 8000)
+		require.ErrorContains(t, err, "not inside the folder", rel)
+		require.Nil(t, frames, rel)
+	}
+	_, err := p.load(ctx, missing, 8000)
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, missing), 0o755))
+	_, err = p.load(ctx, missing, 8000)
+	require.ErrorContains(t, err, "not a regular file", "a folder by the name of a message")
+
+	frames, err := p.load(ctx, store(t, dir, toneWav(1)), 8000)
+	require.NoError(t, err)
+	require.InDelta(t, lineFrames, len(frames), 1)
+}
+
+func TestPromptSettings(t *testing.T) {
+	log := logger.GetLogger()
+	require.Nil(t, newPrompts(config.InboundPromptsConfig{}, true, log), "no folder named: the messages are off")
+	require.Nil(t, newPrompts(config.InboundPromptsConfig{Dir: t.TempDir()}, false, log),
+		"without the ringing tone there is nothing to play a message with")
+
+	notYet := filepath.Join(t.TempDir(), "not-yet")
+	p := newPrompts(config.InboundPromptsConfig{Dir: notYet, After: 2 * time.Second, Every: 20 * time.Second}, true, log)
+	require.NotNil(t, p, "a folder that is not there yet does not stop the service")
+	require.Equal(t, notYet, p.dir)
+	require.Equal(t, 2*time.Second, p.after)
+	require.Equal(t, 20*time.Second, p.every)
+	require.Equal(t, 5*time.Second, p.again, "the look is repeated after every ring of the ETSI tone")
+}
+
+// No instruction ever comes: the caller hears the ringing tone, as without
+// the key, and the call goes on.
+func TestNoInstructionRingsOnly(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, _ := withPrompts(t, 60*time.Millisecond, time.Minute)
+	ext := newExt(t, conf, 100*time.Millisecond)
+	r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, &participant{})
 	time.Sleep(500 * time.Millisecond)
-	for i, r := range rooms {
+	require.Zero(t, l.count(lineFrame), "the caller hears no message")
+	require.Greater(t, l.count(toneFrame), 15, "only the ringing tone")
+	require.False(t, ready(closed))
+	require.Nil(t, inner.output())
+	require.NoError(t, r.Close())
+	require.Eventually(t, func() bool { return ready(closed) }, time.Second, 2*time.Millisecond,
+		"a room the call has left is closed")
+}
+
+// A room whose call is joined before it is told anything (LiveKit's real room
+// before Connect) has no participant: that is no instruction, and no harm.
+func TestNoParticipantIsNoInstruction(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, _ := withPrompts(t, 60*time.Millisecond, time.Minute)
+	ext := newExt(t, conf, 100*time.Millisecond)
+	ext.StateHandler(&recorder{}, info("SCL_1", livekit.SIPCallDirection_SCD_INBOUND))
+	r := newRoom(ext, newInnerRoom(), logger.GetLogger())
+	r.participant = func() attributes { return nil }
+	require.NoError(t, r.Connect(context.Background(), conf, sip.RoomConfig{
+		Participant: sip.ParticipantConfig{Attributes: map[string]string{livekit.AttrSIPCallID: "SCL_1"}},
+	}))
+	require.True(t, ready(r.Subscribed()))
+	l := &leg{}
+	r.WriteOutboundAudioTo(l)
+	time.Sleep(300 * time.Millisecond)
+	require.Zero(t, l.count(lineFrame))
+	require.Greater(t, l.count(toneFrame), 10)
+	require.NoError(t, r.Close())
+}
+
+func TestWaitMessageBetweenRings(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, dir := withPrompts(t, 100*time.Millisecond, 200*time.Millisecond)
+	ext := newExt(t, conf, 100*time.Millisecond)
+	p := &participant{}
+	p.serve(says(store(t, dir, toneWav(lineSeconds)), "wait"))
+	r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
+
+	// Tone for "after", the message, tone for "every", the message, tone again.
+	require.Eventually(t, func() bool { return len(l.runs()) >= 5 }, 5*time.Second, 10*time.Millisecond)
+	runs := l.runs()
+	require.Equal(t, "tltlt", kinds(runs[:5]))
+	require.InDelta(t, 5, runs[0].n, 2, "the first message comes after 100 ms of tone")
+	require.InDelta(t, lineFrames, runs[1].n, 2, "the whole message is played")
+	require.InDelta(t, 10, runs[2].n, 2, "the next comes after 200 ms of tone")
+	require.InDelta(t, lineFrames, runs[3].n, 2)
+	require.EqualValues(t, 2, linesPlayed(r), "two messages were played to their end")
+	require.Nil(t, inner.output(), "the room's mixer must not write to the leg meanwhile")
+	require.False(t, ready(closed), "a waiting caller's call goes on")
+	require.NoError(t, r.Close())
+}
+
+func TestHangupMessageOnceThenTheCallEnds(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, dir := withPrompts(t, 100*time.Millisecond, 200*time.Millisecond)
+	ext := newExt(t, conf, 100*time.Millisecond)
+	p := &participant{}
+	p.serve(says(store(t, dir, toneWav(lineSeconds)), "hangup"))
+	r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
+
+	require.Eventually(t, func() bool { return ready(closed) }, 5*time.Second, 5*time.Millisecond,
+		"after the message the room tells the call it is gone")
+	runs := l.runs()
+	require.Equal(t, "tl", kinds(runs), "the tone, then the message once, and nothing after it")
+	require.InDelta(t, 5, runs[0].n, 2)
+	require.InDelta(t, lineFrames, runs[1].n, 2)
+	require.Equal(t, livekit.DisconnectReason_CLIENT_INITIATED, r.ClosedReason())
+	require.Same(t, l, inner.output(), "the leg went back to the room, which closes it with the call")
+
+	// LiveKit's inbound call then hangs up as for any room that closes.
+	require.NoError(t, r.Close())
+	require.Len(t, inner.closes, 1)
+	require.Same(t, l, inner.outAtClose)
+	after := l.frames.Load()
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, after, l.frames.Load())
+}
+
+// The instruction comes after the first look, and wrong at first: it is
+// picked up at the next look, and the tone goes on as one cadence until then.
+func TestAnInstructionThatComesLate(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, dir := withPrompts(t, 100*time.Millisecond, time.Minute)
+	ext := newExt(t, conf, 300*time.Millisecond) // looks at 100, 400, 700 ms
+	p := &participant{}
+	p.serve(says(missing, "later"))
+	rel := store(t, dir, toneWav(lineSeconds))
+	r, _, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
+	time.Sleep(200 * time.Millisecond)
+	p.serve(says(rel, "hangup"))
+
+	require.Eventually(t, func() bool { return ready(closed) }, 5*time.Second, 5*time.Millisecond)
+	runs := l.runs()
+	require.Equal(t, "tl", kinds(runs))
+	require.InDelta(t, 20, runs[0].n, 2, "picked up at the second look, 400 ms in")
+	require.NoError(t, r.Close())
+}
+
+// The first valid instruction holds for the whole call.
+func TestTheFirstInstructionWins(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, dir := withPrompts(t, 60*time.Millisecond, 200*time.Millisecond)
+	ext := newExt(t, conf, 100*time.Millisecond)
+	p := &participant{}
+	p.serve(says(store(t, dir, toneWav(lineSeconds)), "wait"))
+	r, _, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
+	require.Eventually(t, func() bool { return l.count(lineFrame) >= 3 }, 2*time.Second, 2*time.Millisecond)
+	p.serve(says(missing, "hangup"))
+
+	require.Eventually(t, func() bool { return len(l.runs()) >= 4 }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, "tltl", kinds(l.runs()[:4]), "the message is played again, as the first instruction said")
+	require.False(t, ready(closed), "and the call is not ended")
+	require.NoError(t, r.Close())
+}
+
+func TestAMessageFileThatCannotBeUsed(t *testing.T) {
+	stereo := canonicalHeader(32000)
+	stereo.Channels, stereo.ByteRate, stereo.Align = 2, 64000, 4
+	conf, dir := withPrompts(t, 60*time.Millisecond, 200*time.Millisecond)
+	bad := store(t, dir, stereo.file(toneSamples(16000)))
+
+	t.Run("wait: the tone alone, for the rest of the call", func(t *testing.T) {
+		noGoroutineLeft(t)
+		ext := newExt(t, conf, 100*time.Millisecond)
+		for i, name := range []string{missing, bad} {
+			p := &participant{}
+			p.serve(says(name, "wait"))
+			r, _, l, closed := startCall(t, ext, conf, "SCL_"+string(rune('a'+i)), 8000, p)
+			time.Sleep(600 * time.Millisecond)
+			require.Zero(t, l.count(lineFrame), "file %d", i)
+			require.Greater(t, l.count(toneFrame), 20, "file %d: the caller still hears the ringing tone", i)
+			require.False(t, ready(closed), "file %d", i)
+			require.NoError(t, r.Close())
+		}
+	})
+	t.Run("hangup: the call ends at once", func(t *testing.T) {
+		noGoroutineLeft(t)
+		ext := newExt(t, conf, 100*time.Millisecond)
+		for i, name := range []string{missing, bad} {
+			p := &participant{}
+			p.serve(says(name, "hangup"))
+			r, inner, l, closed := startCall(t, ext, conf, "SCL_"+string(rune('a'+i)), 8000, p)
+			require.Eventually(t, func() bool { return ready(closed) }, time.Second, 2*time.Millisecond, "file %d", i)
+			require.Zero(t, l.count(lineFrame), "file %d", i)
+			require.Less(t, l.count(toneFrame), 10, "file %d: right after the first look", i)
+			require.Equal(t, livekit.DisconnectReason_CLIENT_INITIATED, r.ClosedReason())
+			require.NoError(t, r.Close())
+			require.Len(t, inner.closes, 1)
+		}
+	})
+}
+
+// A seller arrives during the first ring: no message, and no hang-up either.
+func TestASellerArrivesDuringTheFirstRing(t *testing.T) {
+	for _, then := range []string{"wait", "hangup"} {
+		t.Run(then, func(t *testing.T) {
+			noGoroutineLeft(t)
+			conf, dir := withPrompts(t, 300*time.Millisecond, 200*time.Millisecond)
+			ext := newExt(t, conf, 100*time.Millisecond)
+			p := &participant{}
+			p.serve(says(store(t, dir, toneWav(lineSeconds)), then))
+			r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
+			require.Eventually(t, func() bool { return l.frames.Load() >= 3 }, time.Second, 2*time.Millisecond)
+
+			close(inner.subscribed)
+			require.Eventually(t, func() bool { return inner.output() == msdk.PCM16Writer(l) }, time.Second, 2*time.Millisecond)
+			after := l.frames.Load()
+			time.Sleep(500 * time.Millisecond)
+			require.Equal(t, after, l.frames.Load(), "nothing reaches the leg after the handover")
+			require.Zero(t, l.count(lineFrame))
+			require.False(t, ready(closed), "the seller has the call")
+			require.NoError(t, r.Close())
+		})
+	}
+}
+
+// The file is read on the way to the first message. Whoever ends the wait
+// holds the call's lock until the player has returned, so a read that takes
+// long (a slow disk) must not be what they wait for.
+func TestASellerArrivesWhileTheFileIsRead(t *testing.T) {
+	for _, then := range []string{"wait", "hangup"} {
+		t.Run(then, func(t *testing.T) {
+			noGoroutineLeft(t)
+			conf, dir := withPrompts(t, 60*time.Millisecond, 200*time.Millisecond)
+			ext := newExt(t, conf, 100*time.Millisecond)
+			reading, release := make(chan struct{}, 1), make(chan struct{})
+			letGo := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(letGo)
+			ext.prompts.read = func(path string) (msdk.PCM16Sample, error) {
+				reading <- struct{}{}
+				<-release // this read does not come back until the test says so
+				return readPrompt(path)
+			}
+			p := &participant{}
+			p.serve(says(store(t, dir, toneWav(lineSeconds)), then))
+			r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
+			select {
+			case <-reading:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the file was never read")
+			}
+
+			close(inner.subscribed)
+			require.Eventually(t, func() bool { return inner.output() == msdk.PCM16Writer(l) }, time.Second, 2*time.Millisecond,
+				"the leg must go to the room at once, file or no file")
+			after := l.frames.Load()
+			letGo()
+			time.Sleep(150 * time.Millisecond)
+			require.Equal(t, after, l.frames.Load(), "and the read that came back late plays nothing")
+			require.Zero(t, l.count(lineFrame))
+			require.False(t, ready(closed))
+			require.NoError(t, r.Close())
+		})
+	}
+}
+
+// A seller arrives in the middle of the message: it is cut off there, and a
+// "hangup" message does not end the call it did not finish.
+func TestASellerArrivesInTheMiddleOfTheMessage(t *testing.T) {
+	for _, then := range []string{"wait", "hangup"} {
+		t.Run(then, func(t *testing.T) {
+			noGoroutineLeft(t)
+			conf, dir := withPrompts(t, 60*time.Millisecond, time.Minute)
+			ext := newExt(t, conf, 100*time.Millisecond)
+			p := &participant{}
+			p.serve(says(store(t, dir, toneWav(lineSeconds)), then))
+			r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
+			require.Eventually(t, func() bool { return l.count(lineFrame) >= 3 }, 2*time.Second, 2*time.Millisecond, "the message must have begun")
+
+			close(inner.subscribed)
+			require.Eventually(t, func() bool { return inner.output() == msdk.PCM16Writer(l) }, time.Second, 2*time.Millisecond,
+				"the leg must go to the room once someone is there")
+			after := l.frames.Load()
+			time.Sleep(lineSeconds*time.Second + 200*time.Millisecond) // longer than what was left of the message
+			require.Equal(t, after, l.frames.Load(), "no frame of the message may follow the handover")
+			require.Less(t, l.count(lineFrame), lineFrames-2, "the message was cut off, not played out")
+			require.False(t, ready(closed), "the call goes on with the seller")
+			require.Zero(t, l.closes.Load())
+			require.NoError(t, r.Close())
+		})
+	}
+}
+
+// The caller hangs up in the middle of the message.
+func TestTheCallerHangsUpDuringTheMessage(t *testing.T) {
+	for _, then := range []string{"wait", "hangup"} {
+		t.Run(then, func(t *testing.T) {
+			noGoroutineLeft(t)
+			conf, dir := withPrompts(t, 60*time.Millisecond, time.Minute)
+			ext := newExt(t, conf, 100*time.Millisecond)
+			p := &participant{}
+			p.serve(says(store(t, dir, toneWav(lineSeconds)), then))
+			r, inner, l, _ := startCall(t, ext, conf, "SCL_1", 8000, p)
+			require.Eventually(t, func() bool { return l.count(lineFrame) >= 3 }, 2*time.Second, 2*time.Millisecond)
+
+			require.NoError(t, r.Close())
+			require.Same(t, l, inner.outAtClose, "the room must hold the leg's writer when it closes, so that it closes it")
+			after := l.frames.Load()
+			time.Sleep(150 * time.Millisecond)
+			require.Equal(t, after, l.frames.Load())
+		})
+	}
+}
+
+// LiveKit's room goes first (the room was deleted): its reason stands, and
+// the call ends as it always has.
+func TestTheRoomUnderneathGoesFirst(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, _ := withPrompts(t, 60*time.Millisecond, time.Minute)
+	ext := newExt(t, conf, 100*time.Millisecond)
+	r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, &participant{})
+	close(inner.gone)
+	require.Eventually(t, func() bool { return ready(closed) }, time.Second, 2*time.Millisecond)
+	require.Equal(t, livekit.DisconnectReason_ROOM_DELETED, r.ClosedReason())
+	require.Eventually(t, func() bool { return inner.output() == msdk.PCM16Writer(l) }, time.Second, 2*time.Millisecond)
+	require.NoError(t, r.Close())
+}
+
+// Only an inbound room with messages switched on answers Closed with a
+// channel of its own; every other room answers with LiveKit's.
+func TestClosedIsLiveKitsOwnWhereNoMessageCanEndTheCall(t *testing.T) {
+	conf, _ := withPrompts(t, 60*time.Millisecond, time.Minute)
+	_, _, out, inner := setup(t, conf, livekit.SIPCallDirection_SCD_OUTBOUND)
+	require.True(t, out.Closed() == (<-chan struct{})(inner.gone), "an outbound room")
+
+	_, _, off, inner := setup(t, bothOn(), livekit.SIPCallDirection_SCD_INBOUND)
+	require.True(t, off.Closed() == (<-chan struct{})(inner.gone), "an inbound room without inbound_prompts")
+	require.Equal(t, livekit.DisconnectReason_ROOM_DELETED, off.ClosedReason())
+}
+
+// The file is 16 kHz. The writer a call hands over takes 48 kHz, the room's
+// rate, whatever the phone's codec is; the message is fitted to any rate from
+// 8 to 48 kHz all the same. Every frame the leg gets, tone or message, is
+// 20 ms at the leg's own rate.
+func TestTheMessageIsPlayedAtTheLegsSampleRate(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, dir := withPrompts(t, 60*time.Millisecond, time.Minute)
+	rel := store(t, dir, toneWav(lineSeconds))
+	ext := newExt(t, conf, 100*time.Millisecond)
+	for _, rate := range []int{8000, 16000, sip.RoomSampleRate} {
+		p := &participant{}
+		p.serve(says(rel, "hangup"))
+		r, _, l, closed := startCall(t, ext, conf, "SCL_1", rate, p)
+		require.Eventually(t, func() bool { return ready(closed) }, 5*time.Second, 5*time.Millisecond, "at %d Hz", rate)
+		require.InDelta(t, lineFrames, l.count(lineFrame), 2, "at %d Hz the message still lasts a second", rate)
+		require.Equal(t, []int{rate / 50}, l.frameSizes(), "at %d Hz", rate)
 		require.NoError(t, r.Close())
-		require.InDelta(t, lineFrames, legs[i].count(lineFrame), 2, "caller %d", i)
-		require.Equal(t, []int{legs[i].SampleRate() / 50}, legs[i].frameSizes(), "caller %d", i)
 	}
 }
 
@@ -372,47 +678,59 @@ func TestCallersWaitingAtOnceAllHearTheLine(t *testing.T) {
 // cannot work with, so such a rate must be refused before it is asked. That
 // this test ends at all is the proof.
 func TestRatesTheResamplerCannotTakeNeverReachIt(t *testing.T) {
-	line, rate, err := readLine(lineFile)
+	line, err := decodePrompt(toneWav(lineSeconds))
 	require.NoError(t, err)
-	for _, c := range [][2]int{{0, 8000}, {-1, 8000}, {rate, 0}, {rate, 49}, {1 << 40, 8000}, {rate, 96000}, {4000, rate}} {
+	for _, c := range [][2]int{{0, 8000}, {-1, 8000}, {promptRate, 0}, {promptRate, 49}, {1 << 40, 8000}, {promptRate, 96000}, {4000, promptRate}} {
 		frames, err := cutFrames(line, c[0], c[1])
 		require.ErrorContains(t, err, "both must be 8000 to 48000 Hz", "from %d to %d Hz", c[0], c[1])
 		require.Nil(t, frames)
 	}
 	for _, to := range []int{8000, 16000, 44100, sip.RoomSampleRate} {
-		frames, err := cutFrames(line, rate, to)
+		frames, err := cutFrames(line, promptRate, to)
 		require.NoError(t, err)
 		require.InDelta(t, lineFrames, len(frames), 1, "to %d Hz", to)
 	}
 
-	// A leg of a rate that is refused gets the ringing tone, and no line.
-	conf, path := withPrompt(t, 60*time.Millisecond, time.Minute)
-	put(t, path, fixture(t, lineFile))
-	ext := New(conf, logger.GetLogger(), nil)
-	l := waitOnce(t, ext, conf, "SCL_1", 96000, 300*time.Millisecond)
+	// A leg of a rate that is refused gets the ringing tone, and no message.
+	noGoroutineLeft(t)
+	conf, dir := withPrompts(t, 60*time.Millisecond, time.Minute)
+	ext := newExt(t, conf, 100*time.Millisecond)
+	p := &participant{}
+	p.serve(says(store(t, dir, toneWav(lineSeconds)), "wait"))
+	r, _, l, _ := startCall(t, ext, conf, "SCL_1", 96000, p)
+	time.Sleep(300 * time.Millisecond)
 	require.Zero(t, l.count(lineFrame))
 	require.Greater(t, l.count(toneFrame), 10)
+	require.NoError(t, r.Close())
 }
 
-// A file can make the decoder panic: this one is a single Ogg page that says
-// it has no segments, which the decoder's page reader does not expect. That
-// costs the line. It must not cost the service, nor the tone.
-func TestAFileThatCrashesTheDecoderCostsOnlyTheLine(t *testing.T) {
-	crasher := make([]byte, 27)
-	copy(crasher, "OggS")
-	require.Panics(t, func() { oggvorbis.ReadAll(bytes.NewReader(crasher)) }, "the file no longer crashes the decoder: find another")
-
-	conf, path := withPrompt(t, 60*time.Millisecond, time.Minute)
-	put(t, path, crasher)
-	_, _, err := readLine(path)
-	require.ErrorContains(t, err, "reading the recording failed")
-
-	ext := New(conf, logger.GetLogger(), nil)
-	l := waitOnce(t, ext, conf, "SCL_1", 8000, 300*time.Millisecond)
-	require.Zero(t, l.count(lineFrame))
-	require.Greater(t, l.count(toneFrame), 10, "the caller still hears the ringing tone")
-
-	put(t, path, fixture(t, lineFile))
-	l = waitOnce(t, ext, conf, "SCL_2", 8000, 300*time.Millisecond)
-	require.NotZero(t, l.count(lineFrame), "and a good recording put in its place is played")
+// Callers who wait at the same time, on legs of different rates, each read
+// their own message.
+func TestCallersWaitingAtOnceEachHearTheirOwn(t *testing.T) {
+	noGoroutineLeft(t)
+	conf, dir := withPrompts(t, 60*time.Millisecond, time.Minute)
+	ext := newExt(t, conf, 100*time.Millisecond)
+	short, long := store(t, dir, toneWav(1)), store(t, dir, toneWav(1.4))
+	type caller struct {
+		r      *room
+		l      *leg
+		frames int
+	}
+	var callers []caller
+	for i, rate := range []int{8000, 8000, 16000, sip.RoomSampleRate, sip.RoomSampleRate, 8000} {
+		rel, frames := short, 50
+		if i%2 == 1 {
+			rel, frames = long, 70
+		}
+		p := &participant{}
+		p.serve(says(rel, "wait"))
+		r, _, l, _ := startCall(t, ext, conf, "SCL_"+string(rune('a'+i)), rate, p)
+		callers = append(callers, caller{r, l, frames})
+	}
+	time.Sleep(1700 * time.Millisecond)
+	for i, c := range callers {
+		require.NoError(t, c.r.Close())
+		require.InDelta(t, c.frames, c.l.count(lineFrame), 2, "caller %d", i)
+		require.Equal(t, []int{c.l.SampleRate() / 50}, c.l.frameSizes(), "caller %d", i)
+	}
 }

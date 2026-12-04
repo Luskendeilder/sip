@@ -65,10 +65,15 @@ type room struct {
 	ring           *ringback // the ringing tone, while it plays
 	closed         bool
 	statusOnce     sync.Once
+
+	hangup     chan struct{} // closed when a "hangup" message has been played: the call is to end
+	leaving    chan struct{} // closed when the call leaves the room (CloseWithReason)
+	closedOnce sync.Once
+	closedCh   <-chan struct{} // what Closed returns; made the first time it is asked for
 }
 
 func newRoom(ext *Extensions, inner sip.RoomInterface, log logger.Logger) *room {
-	r := &room{RoomInterface: inner, ext: ext, log: log}
+	r := &room{RoomInterface: inner, ext: ext, log: log, hangup: make(chan struct{}), leaving: make(chan struct{})}
 	r.participant = func() attributes {
 		if lk := inner.Room(); lk != nil && lk.LocalParticipant != nil {
 			return lk.LocalParticipant
@@ -181,16 +186,17 @@ func (r *room) Subscribed() <-chan struct{} {
 // the room and the tone is played into it instead. The moment the room has
 // someone to listen to, the tone stops and the writer goes to the room. A
 // caller on an answered line otherwise sits in silence while the application
-// finds an agent, and hangs up. With inbound_wait_prompt the caller also hears
-// a recorded line between rings (see playWaiting).
+// finds an agent, and hangs up. With inbound_prompts the caller also hears the
+// message the application names for the call (see playWaiting).
 //
 // The tone is decided once, the first time a leg is handed over. A call that
 // is answered before it is asked to wait (a PIN prompt), and a leg handed
 // back later (LiveKit's own transfer), never ring.
 //
 // The room's mixer never writes to the leg while the tone plays, so its
-// silence frames and the tone do not interleave. Neither the tone nor the line
-// is published to the room: recordings and the agent hear nothing of them.
+// silence frames and the tone do not interleave. Neither the tone nor the
+// message is published to the room: recordings and the agent hear nothing of
+// them.
 func (r *room) WriteOutboundAudioTo(w msdk.PCM16Writer) msdk.PCM16Writer {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -227,14 +233,15 @@ func (r *room) shouldRingLocked() bool {
 	}
 }
 
-// ringback is one playing of the ringing tone, and of the recorded line
-// between rings, into a call's SIP leg.
+// ringback is one playing of the ringing tone, and of the message between
+// rings, into a call's SIP leg.
 type ringback struct {
 	leg     msdk.PCM16Writer // the leg's writer, kept from the room while the tone plays
 	started time.Time
 	cancel  context.CancelFunc
 	played  chan struct{} // closed when the player has written its last frame
-	lines   atomic.Int32  // how many times the recorded line was played to its end
+	over    chan struct{} // closed by the player when the call is to end: a "hangup" message is done
+	lines   atomic.Int32  // how many times the message was played to its end
 }
 
 // stop ends the tone and the line, and returns once no further frame can
@@ -246,28 +253,153 @@ func (rb *ringback) stop() {
 }
 
 // playWaiting is what the caller hears until someone is in the room: the
-// ringing tone, and with inbound_wait_prompt a recorded line between rings.
-// The tone plays for the prompt's "after", then the line, then the tone for
-// its "every", then the line again, and so on. Each ring starts over with the
-// tone, so the line never follows straight on a cut-off tone as long as both
-// times end in the quiet part of a ring.
+// ringing tone, and with inbound_prompts the message the application names
+// for the call.
 //
-// It returns when ctx is cancelled, which is how the tone has always stopped.
+// The tone plays for "after", and then the player looks for the application's
+// instruction (PromptFileAttr, PromptThenAttr); while there is none it looks
+// again after every further ring, and the tone goes on as one unbroken
+// cadence. It never stops looking: an instruction that comes late, or never,
+// costs the caller nothing but the message.
+//
+// With "wait" the caller hears the message, the tone for "every", the message
+// again, and so on. Each of those rings starts over with the tone, so the
+// message never follows straight on a cut-off tone as long as "every" ends in
+// the quiet part of a ring. With "hangup" the caller hears the message once,
+// and the player closes rb.over: the call is to end (see Closed).
+//
+// A message file that cannot be used is reported once. With "wait" the caller
+// hears the tone alone for the rest of the wait. With "hangup" the call ends
+// at once: the line is closed, and ringing on would only keep the caller.
+//
+// It returns when ctx is cancelled, which is how the tone has always stopped,
+// whatever it is doing then: ringing, reading the file, or in the middle of
+// the message.
 func (r *room) playWaiting(ctx context.Context, rb *ringback) error {
-	prompt := r.ext.prompt
-	line := prompt.framesFor(ctx, rb.leg.SampleRate())
-	if line == nil {
+	p := r.ext.prompts
+	if p == nil {
 		return tones.Play(ctx, rb.leg, ringVolume, tones.ETSIRinging)
 	}
-	for ring := prompt.after; ; ring = prompt.every {
-		if err := ringFor(ctx, rb.leg, ring); err != nil {
-			return err
+	in, err := r.awaitInstruction(ctx, rb.leg, p)
+	if err != nil {
+		return err
+	}
+	r.log.Infow("inbound prompt: instruction", "file", in.file, "then", in.then(),
+		"afterMs", time.Since(rb.started).Milliseconds())
+	line, err := p.load(ctx, in.file, rb.leg.SampleRate())
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		r.log.Warnw("inbound prompt: cannot use the message file", err, "file", in.file, "then", in.then())
+		if in.hangup {
+			close(rb.over)
+			return nil
 		}
+		return tones.Play(ctx, rb.leg, ringVolume, tones.ETSIRinging)
+	}
+	for {
 		if err := msdk.PlayAudio(ctx, rb.leg, msdk.DefFrameDur, line); err != nil {
 			return err
 		}
+		if ctx.Err() != nil {
+			return ctx.Err() // cut off, whatever the player says
+		}
 		rb.lines.Add(1)
+		if in.hangup {
+			close(rb.over)
+			return nil
+		}
+		if err := ringFor(ctx, rb.leg, p.every); err != nil {
+			return err
+		}
 	}
+}
+
+// awaitInstruction plays the ringing tone until the application's instruction
+// is there, and returns it. It looks after "after" and then after every ring.
+// It returns ctx's error when ctx ends first, and the leg's when the leg takes
+// no more audio.
+func (r *room) awaitInstruction(ctx context.Context, leg msdk.PCM16Writer, p *prompts) (instruction, error) {
+	ringing, stop := context.WithCancel(ctx)
+	defer stop()
+	look := &lookout{PCM16Writer: leg, room: r, stop: stop, due: framesIn(p.after), again: max(1, framesIn(p.again))}
+	err := tones.Play(ringing, look, ringVolume, tones.ETSIRinging)
+	if ctx.Err() != nil {
+		return instruction{}, ctx.Err()
+	}
+	if look.found {
+		return look.in, nil
+	}
+	if err == nil || errors.Is(err, context.Canceled) {
+		err = errors.New("the ringing tone ended by itself")
+	}
+	return instruction{}, err
+}
+
+// framesIn is how many 20 ms frames of the tone last d.
+func framesIn(d time.Duration) int {
+	return int(d / msdk.DefFrameDur)
+}
+
+// lookout is the caller's leg while the ringing tone waits for an instruction.
+// It counts the tone's frames, which is the tone's own clock, and looks for
+// the instruction when one is due. Once it has one it stops the tone and lets
+// no further frame through. Only the player's goroutine uses it.
+type lookout struct {
+	msdk.PCM16Writer
+	room *room
+	stop context.CancelFunc
+
+	frames   int // frames written so far
+	due      int // the frame count at which to look next
+	again    int // frames between two looks
+	found    bool
+	in       instruction
+	reported bool // an unusable instruction was logged; once a call is enough
+}
+
+func (w *lookout) WriteSample(s msdk.PCM16Sample) error {
+	if w.found {
+		return nil // the tone is being stopped; the message comes next
+	}
+	if w.frames == w.due {
+		if w.look() {
+			w.stop()
+			return nil
+		}
+		w.due += w.again
+	}
+	w.frames++
+	return w.PCM16Writer.WriteSample(s)
+}
+
+// look reads the instruction from the attributes of the call's own
+// participant. The server's copy of them reaches the SDK's local participant
+// whenever it changes, which is how the application's UpdateParticipant gets
+// here.
+func (w *lookout) look() bool {
+	p := w.room.participant()
+	if p == nil {
+		return false // the room is not joined (yet)
+	}
+	in, ok, why := parseInstruction(p.Attributes())
+	if ok {
+		w.in, w.found = in, true
+		return true
+	}
+	if why != "" && !w.reported {
+		w.reported = true
+		w.room.log.Warnw("inbound prompt: no usable instruction yet", nil, "why", why)
+	}
+	return false
+}
+
+func (in instruction) then() string {
+	if in.hangup {
+		return promptThenHangup
+	}
+	return promptThenWait
 }
 
 // ringFor plays the ringing tone for d, from the start of a ring.
@@ -286,7 +418,7 @@ func ringFor(ctx context.Context, leg msdk.PCM16Writer, d time.Duration) error {
 
 func (r *room) startRingback(leg msdk.PCM16Writer) *ringback {
 	ctx, cancel := context.WithCancel(context.Background())
-	rb := &ringback{leg: leg, started: time.Now(), cancel: cancel, played: make(chan struct{})}
+	rb := &ringback{leg: leg, started: time.Now(), cancel: cancel, played: make(chan struct{}), over: make(chan struct{})}
 	go func() {
 		defer close(rb.played)
 		err := r.playWaiting(ctx, rb)
@@ -301,6 +433,8 @@ func (r *room) startRingback(leg msdk.PCM16Writer) *ringback {
 		case <-r.RoomInterface.Subscribed():
 		case <-r.RoomInterface.Closed():
 			reason = "room-closed"
+		case <-rb.over:
+			reason = "hangup"
 		case <-time.After(maxRingback):
 			reason = "max-duration"
 		case <-ctx.Done():
@@ -315,8 +449,65 @@ func (r *room) startRingback(leg msdk.PCM16Writer) *ringback {
 		rb.stop()
 		r.RoomInterface.WriteOutboundAudioTo(rb.leg)
 		r.logStopped(rb, reason)
+		if reason == "hangup" {
+			// Only here, and only once: someone who arrived first has taken
+			// the leg, and then the call goes on.
+			close(r.hangup)
+		}
 	}()
 	return rb
+}
+
+// Closed is what a call waits on to learn that its room is gone, and it ends
+// the call when it fires: LiveKit's inbound call sends the caller a BYE then.
+//
+// With inbound_prompts the room of an inbound call is also "gone" when a
+// "hangup" message has been played (see playWaiting): that is how the service
+// ends such a call, by the same path as any call whose room closes. Every
+// other room answers with LiveKit's own channel.
+//
+// The channel is made the first time it is asked for, after Connect, and the
+// goroutine behind it ends when the call leaves the room at the latest.
+func (r *room) Closed() <-chan struct{} {
+	r.closedOnce.Do(func() {
+		inner := r.RoomInterface.Closed()
+		r.mu.Lock()
+		outbound := r.call != nil && !r.call.inbound
+		r.mu.Unlock()
+		if r.ext.prompts == nil || outbound {
+			r.closedCh = inner
+			return
+		}
+		ch := make(chan struct{})
+		r.closedCh = ch
+		go func() {
+			defer close(ch)
+			select {
+			case <-inner:
+			case <-r.hangup:
+			case <-r.leaving:
+			}
+		}()
+	})
+	return r.closedCh
+}
+
+// ClosedReason is why the room is gone. For a call that a "hangup" message
+// ended it is CLIENT_INITIATED: the participant itself chose to leave. LiveKit
+// counts that as a call that ended as it should ("removed") and reports it as
+// the same disconnect reason as a caller who hangs up.
+func (r *room) ClosedReason() livekit.DisconnectReason {
+	select {
+	case <-r.RoomInterface.Closed():
+		return r.RoomInterface.ClosedReason() // LiveKit's room went first; its reason stands
+	default:
+	}
+	select {
+	case <-r.hangup:
+		return livekit.DisconnectReason_CLIENT_INITIATED
+	default:
+		return r.RoomInterface.ClosedReason()
+	}
 }
 
 func (r *room) logStopped(rb *ringback, reason string) {
@@ -337,6 +528,9 @@ func (r *room) Close() error {
 // response behind as participant attributes (see leaveFinalStatus).
 func (r *room) CloseWithReason(reason livekit.DisconnectReason) error {
 	r.mu.Lock()
+	if !r.closed {
+		close(r.leaving)
+	}
 	r.closed = true
 	if rb := r.ring; rb != nil {
 		r.ring = nil

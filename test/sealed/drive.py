@@ -5,9 +5,14 @@ Creates trunks and a dispatch rule on the LiveKit server, then places:
   - a warm-transfer room (customer leg, a consult leg told not to hear the
     customer, and a control leg),
   - the same three outbound calls over TCP plus three at once,
-  - one inbound call, acting as the carrier itself: it listens for the ringing
-    tone and the recorded line between rings, then brings a second leg into
-    the caller's room in the middle of the line and listens for it.
+  - five inbound calls, acting as the carrier itself, each listening to what
+    the caller hears. On four of them it tells the service, the way the
+    application does (attributes set with UpdateParticipant), which message
+    to play and what follows it: one call with no instruction (the ringing
+    tone only), "wait" (the message between rings, cut off when a second leg
+    is brought into the room), "hangup" (the message once, then the service
+    hangs up), "hangup" told four seconds late, and "hangup" with a file that
+    does not exist.
 In `waited` mode it places dials that wait for the answer, the way the
 application places manual and consult legs.
 It prints what the caller side and the room saw. run.sh collects the rest.
@@ -278,98 +283,232 @@ for i in range(3):
 time.sleep(4)
 trunk_id = udp_trunk_id
 
-# ── one inbound call ─────────────────────────────────────────────────────────
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind(("0.0.0.0", 5060))
-sock.settimeout(0.5)
-caller = ToneSession("inbound-caller", 700, say, port=41000)  # the port the offer below names
-target = (socket.gethostbyname(SIP_HOST), 5060)
-call_id = "in%08x@%s" % (random.getrandbits(32), MY_IP)
-branch = "z9hG4bK%08x" % random.getrandbits(32)
-sdp = "\r\n".join(["v=0", "o=- 1 1 IN IP4 " + MY_IP, "s=-", "c=IN IP4 " + MY_IP, "t=0 0",
-                   "m=audio 41000 RTP/AVP 0 8 101", "a=rtpmap:0 PCMU/8000", "a=rtpmap:8 PCMA/8000",
-                   "a=rtpmap:101 telephone-event/8000", "a=fmtp:101 0-16", "a=sendrecv", ""])
-base = ["Max-Forwards: 70",
-        "From: <sip:+4799999999@%s>;tag=caller1" % MY_IP,
-        "Call-ID: " + call_id,
-        "Contact: <sip:caller@%s:5060>" % MY_IP]
-invite = ["INVITE sip:u0047in@%s:5060 SIP/2.0" % target[0],
-          "Via: SIP/2.0/UDP %s:5060;branch=%s" % (MY_IP, branch),
-          "To: <sip:u0047in@%s>" % target[0], "CSeq: 1 INVITE"] + base + [
-          "Content-Type: application/sdp", "Content-Length: %d" % len(sdp)]
-t0 = time.time()
-sock.sendto(("\r\n".join(invite) + "\r\n\r\n" + sdp).encode(), target)
-say("inbound: INVITE sent")
-to_with_tag = None
-contact_200 = None
-answer_sdp = ""
-seen = set()
-deadline = time.time() + 10
-while time.time() < deadline and contact_200 is None:
-    try:
-        data, _ = sock.recvfrom(65535)
-    except socket.timeout:
-        continue
+# ── inbound calls ────────────────────────────────────────────────────────────
+# The driver is the carrier of these calls: it sends the INVITE, answers the
+# service's BYE, and hears what the caller hears. The service is told what to
+# play the way the application tells it: two attributes on the caller's own
+# participant, set with UpdateParticipant and nothing else.
+PROMPT_FILE = os.environ.get("PROMPT_FILE", "")  # the message run.sh wrote: 3 s of 1600 Hz
+NO_SUCH_FILE = PROMPT_FILE.split("/")[0] + "/" + "0" * 64 + ".wav"
+if not PROMPT_FILE:
+    say("inbound: no PROMPT_FILE given")
+    sys.exit(2)
+sip_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sip_sock.bind(("0.0.0.0", 5060))
+sip_sock.settimeout(0.2)
+SIP_TARGET = (socket.gethostbyname(SIP_HOST), 5060)
+
+
+def parse_sip(data):
     text = data.decode("utf-8", "replace")
     first = text.split("\r\n")[0]
     headers = {}
     for line in text.split("\r\n\r\n")[0].split("\r\n")[1:]:
         k, _, v = line.partition(":")
         headers[k.strip().lower()] = v.strip()
-    if first not in seen:
-        seen.add(first)
-        say("inbound: +%.2fs %s  contact=%s" % (time.time() - t0, first, headers.get("contact", "-")))
-    if first.startswith("SIP/2.0 200") and "INVITE" in headers.get("cseq", ""):
-        to_with_tag = headers.get("to")
-        contact_200 = headers.get("contact", "")
-        answer_sdp = text.partition("\r\n\r\n")[2]
-if contact_200 is None:
-    say("inbound: no 200 OK within 10 s")
-    sys.exit(2)
-uri = contact_200[contact_200.find("<") + 1:contact_200.find(">")] if "<" in contact_200 else contact_200
-ack = ["ACK %s SIP/2.0" % uri,
-       "Via: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08x" % (MY_IP, random.getrandbits(32)),
-       "To: " + to_with_tag, "CSeq: 1 ACK"] + base + ["Content-Length: 0"]
-sock.sendto(("\r\n".join(ack) + "\r\n\r\n").encode(), target)
-say("inbound: ACK sent to %s t=%d" % (uri, now_ms()))
-media_host, media_port = media_address(answer_sdp)
-if not media_host or not media_port:
-    say("inbound: no media address in the answer")
-    sys.exit(2)
-caller.send_to(media_host, media_port)
-# Nobody else is in the room. With the wait prompt of run.sh (the line after
-# 2 s of ringing, then after every 5 s; the line is 3 s long) the caller should
-# hear, counted from the answer: a ring at 0 s, the line from 2 to 5 s, a ring
-# at 5 s, and the line again from 10 to 13 s.
-time.sleep(11.4)
+    return first, headers, text.partition("\r\n\r\n")[2]
 
-# The other party arrives, in the middle of the second playing of the line: a
-# second leg into the caller's room. The room listens to that leg from the
-# moment it is dialled, so the caller's wait ends here. Its far end (the
-# stand-in carrier) answers a second later and sends 1000 Hz.
-rooms = [r.get("name", "") for r in twirp("RoomService", "ListRooms", {}).get("rooms", [])]
-inbound_room = next((name for name in rooms if name.startswith("inbound-org1")), None)
-if not inbound_room:
-    say("inbound: the caller's room was not found among %s" % rooms)
-    sys.exit(2)
-out = twirp("SIP", "CreateSIPParticipant", {
-    "sip_trunk_id": trunk_id, "sip_call_to": "+4733335208", "room_name": inbound_room,
-    "participant_identity": "agent-leg", "participant_name": "agent",
-    "participant_attributes": {"tb.callId": "agentleg", "tb.orgId": "org1"}, "hide_phone_number": True})
-say("inbound: agent leg dialled into the caller's room t=%d -> %s" % (
-    now_ms(), out.get("sip_call_id") or out.get("sipCallId") or out))
-time.sleep(7.5)
-bye = ["BYE %s SIP/2.0" % uri,
-       "Via: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08x" % (MY_IP, random.getrandbits(32)),
-       "To: " + to_with_tag, "CSeq: 2 BYE"] + base + [
-       'Reason: Q.850;cause=16;text="Normal call clearing"', "Content-Length: 0"]
-sock.sendto(("\r\n".join(bye) + "\r\n\r\n").encode(), target)
-say("inbound: BYE sent t=%d" % now_ms())
-caller.close()
-try:
-    data, _ = sock.recvfrom(65535)
-    say("inbound: " + data.decode("utf-8", "replace").split("\r\n")[0])
-except socket.timeout:
-    say("inbound: no answer to BYE")
-time.sleep(4)  # the agent leg is hung up by its far end
+
+class InboundCall:
+    """One inbound call, from INVITE to hang-up, with the caller sending 700 Hz."""
+
+    def __init__(self, label, number, rtp_port):
+        self.label, self.number = label, number
+        self.tone = ToneSession(label, 700, say, port=rtp_port)  # the port the offer names
+        self.rtp_port = rtp_port
+        self.call_id = "in%08x@%s" % (random.getrandbits(32), MY_IP)
+        self.base = ["Max-Forwards: 70",
+                     "From: <sip:%s@%s>;tag=caller%04x" % (number, MY_IP, random.getrandbits(16)),
+                     "Call-ID: " + self.call_id,
+                     "Contact: <sip:caller@%s:5060>" % MY_IP]
+        self.uri = self.to = self.room = self.identity = None
+        self.acked = None
+        self.over = False  # the service hung up
+
+    def log(self, msg):
+        say("inbound %s: %s" % (self.label, msg))
+
+    def since_ack(self):
+        return time.time() - self.acked
+
+    def start(self):
+        sdp = "\r\n".join(["v=0", "o=- 1 1 IN IP4 " + MY_IP, "s=-", "c=IN IP4 " + MY_IP, "t=0 0",
+                           "m=audio %d RTP/AVP 0 8 101" % self.rtp_port, "a=rtpmap:0 PCMU/8000",
+                           "a=rtpmap:8 PCMA/8000", "a=rtpmap:101 telephone-event/8000", "a=fmtp:101 0-16",
+                           "a=sendrecv", ""])
+        invite = ["INVITE sip:u0047in@%s:5060 SIP/2.0" % SIP_TARGET[0],
+                  "Via: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08x" % (MY_IP, random.getrandbits(32)),
+                  "To: <sip:u0047in@%s>" % SIP_TARGET[0], "CSeq: 1 INVITE"] + self.base + [
+                  "Content-Type: application/sdp", "Content-Length: %d" % len(sdp)]
+        t0 = time.time()
+        sip_sock.sendto(("\r\n".join(invite) + "\r\n\r\n" + sdp).encode(), SIP_TARGET)
+        self.log("INVITE sent")
+        contact, answer, seen = None, "", set()
+        deadline = time.time() + 10
+        while time.time() < deadline and contact is None:
+            got = self.receive()
+            if not got:
+                continue
+            first, headers, body = got
+            if headers.get("call-id") != self.call_id or not first.startswith("SIP/2.0"):
+                continue
+            if first not in seen:
+                seen.add(first)
+                self.log("+%.2fs %s  contact=%s" % (time.time() - t0, first, headers.get("contact", "-")))
+            if first.startswith("SIP/2.0 200") and "INVITE" in headers.get("cseq", ""):
+                self.to, contact, answer = headers.get("to"), headers.get("contact", ""), body
+        if contact is None:
+            self.log("no 200 OK within 10 s")
+            return False
+        self.uri = contact[contact.find("<") + 1:contact.find(">")] if "<" in contact else contact
+        ack = ["ACK %s SIP/2.0" % self.uri,
+               "Via: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08x" % (MY_IP, random.getrandbits(32)),
+               "To: " + self.to, "CSeq: 1 ACK"] + self.base + ["Content-Length: 0"]
+        sip_sock.sendto(("\r\n".join(ack) + "\r\n\r\n").encode(), SIP_TARGET)
+        self.acked = time.time()
+        self.log("ACK sent to %s t=%d" % (self.uri, now_ms()))
+        host, port = media_address(answer)
+        if not host or not port:
+            self.log("no media address in the answer")
+            return False
+        self.tone.send_to(host, port)
+        return True
+
+    def receive(self):
+        """One SIP message, or None. A BYE from the service is answered at once."""
+        try:
+            data, peer = sip_sock.recvfrom(65535)
+        except socket.timeout:
+            return None
+        first, headers, body = parse_sip(data)
+        if first.startswith("BYE "):
+            reply = ["SIP/2.0 200 OK"] + ["%s: %s" % (k.title(), headers.get(k, ""))
+                                         for k in ("via", "from", "to", "call-id", "cseq")] + ["Content-Length: 0"]
+            sip_sock.sendto(("\r\n".join(reply) + "\r\n\r\n").encode(), peer)
+            if headers.get("call-id") == self.call_id and not self.over:
+                self.over = True
+                self.log("BYE received t=%d after %.2f s, reason=%s" % (
+                    now_ms(), self.since_ack(), headers.get("reason", "-")))
+        return first, headers, body
+
+    def listen(self, seconds):
+        """Take SIP messages for `seconds`, or until the service has hung up."""
+        deadline = time.time() + seconds
+        while time.time() < deadline and not self.over:
+            self.receive()
+
+    def listen_until(self, since_ack):
+        self.listen(since_ack - self.since_ack())
+
+    def find_room(self):
+        """The caller's room and participant: the one whose sip.phoneNumber is this caller's."""
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            for r in twirp("RoomService", "ListRooms", {}).get("rooms", []):
+                name = r.get("name", "")
+                if not name.startswith("inbound-org1"):
+                    continue
+                for p in participants(name):
+                    if (p.get("attributes") or {}).get("sip.phoneNumber") == self.number:
+                        self.room, self.identity = name, p.get("identity")
+                        self.log("room %s" % name)
+                        return True
+            self.listen(0.1)
+        self.log("the caller's room was not found")
+        return False
+
+    def instruct(self, file, then):
+        out = twirp("RoomService", "UpdateParticipant", {
+            "room": self.room, "identity": self.identity,
+            "attributes": {"tilbyderen.prompt_file": file, "tilbyderen.prompt_then": then}}, room=self.room)
+        self.log("instruction %s set t=%d after %.2f s%s" % (
+            then, now_ms(), self.since_ack(), " (error %s)" % out["_error"] if "_error" in out else ""))
+
+    def agent_leg(self, number):
+        """The other party arrives: a second leg into the caller's room. The room
+        listens to that leg from the moment it is dialled, so the caller's wait
+        ends here. Its far end (the stand-in carrier) answers a second later and
+        sends 1000 Hz."""
+        out = twirp("SIP", "CreateSIPParticipant", {
+            "sip_trunk_id": trunk_id, "sip_call_to": number, "room_name": self.room,
+            "participant_identity": "agent-" + self.label, "participant_name": "agent",
+            "participant_attributes": {"tb.callId": "agent-" + self.label, "tb.orgId": "org1"},
+            "hide_phone_number": True})
+        self.log("agent leg dialled into the caller's room t=%d -> %s" % (
+            now_ms(), out.get("sip_call_id") or out.get("sipCallId") or out))
+
+    def hang_up(self):
+        if self.over:
+            return
+        bye = ["BYE %s SIP/2.0" % self.uri,
+               "Via: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08x" % (MY_IP, random.getrandbits(32)),
+               "To: " + self.to, "CSeq: 2 BYE"] + self.base + [
+               'Reason: Q.850;cause=16;text="Normal call clearing"', "Content-Length: 0"]
+        sip_sock.sendto(("\r\n".join(bye) + "\r\n\r\n").encode(), SIP_TARGET)
+        self.log("BYE sent t=%d" % now_ms())
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            got = self.receive()
+            if got and got[1].get("call-id") == self.call_id and "BYE" in got[1].get("cseq", ""):
+                self.log(got[0])
+                return
+        self.log("no answer to BYE")
+
+    def end(self):
+        self.tone.close()
+
+
+def inbound(label, number, rtp_port):
+    call = InboundCall(label, number, rtp_port)
+    if not call.start() or not call.find_room():
+        sys.exit(2)
+    return call
+
+
+# 1. No instruction ever comes: the caller hears the ringing tone alone, until
+#    the other party arrives six seconds in.
+call = inbound("inbound-caller", "+4799999999", 41000)
+call.listen_until(6.0)
+call.agent_leg("+4733335208")
+call.listen(7.5)
+call.hang_up()
+call.end()
+call.listen(4)  # the agent leg is hung up by its far end
+
+# 2. "wait": the caller should hear, counted from the answer, a ring at 0 s,
+#    the message from 2 to 5 s, rings from 5 to 25 s, and the message again
+#    from 25 s. The other party arrives in the middle of that second playing.
+call = inbound("in-wait", "+4799999901", 41002)
+call.instruct(PROMPT_FILE, "wait")
+call.listen_until(26.4)
+call.agent_leg("+4733336208")
+call.listen(7.5)
+call.hang_up()
+call.end()
+call.listen(4)
+
+# 3. "hangup": a ring, the message from 2 to 5 s, then the service hangs up.
+call = inbound("in-hangup", "+4799999902", 41004)
+call.instruct(PROMPT_FILE, "hangup")
+call.listen(15)
+call.hang_up()  # only if the service did not
+call.end()
+
+# 4. "hangup", told four seconds after the answer: the service looks at 2 s
+#    (nothing yet) and again one ring later, at 7 s, and plays it then.
+call = inbound("in-late", "+4799999903", 41006)
+call.listen_until(4.0)
+call.instruct(PROMPT_FILE, "hangup")
+call.listen(15)
+call.hang_up()
+call.end()
+
+# 5. "hangup" with a file that does not exist: the service hangs up at the
+#    first look, with no message.
+call = inbound("in-missing", "+4799999904", 41008)
+call.instruct(NO_SUCH_FILE, "hangup")
+call.listen(10)
+call.hang_up()
+call.end()
+time.sleep(2)
 say("done")

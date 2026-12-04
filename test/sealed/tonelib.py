@@ -4,12 +4,20 @@ Every stand-in endpoint of a call (the carrier's side of an outbound call, the
 caller's side of the inbound call) sends a sine wave of its own frequency as
 G.711 mu-law RTP, and logs, five times a second, which of the known
 frequencies it hears. check.py reads those lines to tell who heard whom, and
-when: the ringing tone, the audio of the other party, or nothing.
+when: the ringing tone, the message, the audio of the other party, or nothing.
+
+    python tonelib.py message <folder> <organisation id>
+
+writes the message file of the inbound calls (write_message) and prints its
+name; run.sh does that before the image starts.
 """
+import hashlib
 import math
+import os
 import random
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -17,12 +25,13 @@ RATE = 8000
 FRAME = 160  # 20 ms
 WINDOW = 1600  # 200 ms of audio per report
 RINGBACK = 425  # ETSI ringing tone
-WAIT_LINE = 1600  # the recording a waiting caller hears between rings (prompts/wait-1600hz.ogg)
-# Every frequency a stand-in sends, plus the ringing tone and the recorded
-# line. Far enough apart for a 200 ms window to tell them from each other.
+MESSAGE = 1600  # the message file a caller hears (write_message)
+MESSAGE_SECONDS = 3
+# Every frequency a stand-in sends, plus the ringing tone and the message.
+# Far enough apart for a 200 ms window to tell them from each other.
 KNOWN = (425, 600, 700, 900, 1000, 1300, 1600)
 # A tone counts as heard above this amplitude (16-bit scale). The stand-ins
-# send at 8000; the ringing tone and the recorded line are about 16000.
+# send at 8000; the ringing tone and the message are about 16000.
 HEARD_ABOVE = 1200
 
 
@@ -140,6 +149,29 @@ class ToneSession:
                     self.label, int(time.time() * 1000), ",".join(str(f) for f in heard) or "-"))
 
 
+def write_message(folder, org):
+    """Write the message file of the inbound calls where the application would put it.
+
+    It is exactly what the application writes (promptWavHeader in
+    apps/server/src/data/inboundLine.ts in tilbyderen-web-enkel): a 44-byte
+    header, then three seconds of 16-bit mono samples at 16 kHz, here 1600 Hz
+    so that it can be told from the ringing tone and from every stand-in. Its
+    name is the SHA-256 of its bytes. Returns the name relative to `folder`,
+    which is what the application puts in the tilbyderen.prompt_file attribute.
+    """
+    rate = 16000
+    samples = b"".join(struct.pack("<h", int(16000 * math.sin(2 * math.pi * MESSAGE * i / rate)))
+                       for i in range(rate * MESSAGE_SECONDS))
+    header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(samples), b"WAVE", b"fmt ", 16, 1, 1,
+                         rate, rate * 2, 2, 16, b"data", len(samples))
+    data = header + samples
+    rel = "%s/%s.wav" % (org, hashlib.sha256(data).hexdigest())
+    os.makedirs(os.path.join(folder, org), exist_ok=True)
+    with open(os.path.join(folder, rel), "wb") as f:
+        f.write(data)
+    return rel
+
+
 def media_address(sdp):
     """The address and audio port an SDP body asks for."""
     host, port = None, None
@@ -149,3 +181,7 @@ def media_address(sdp):
         elif line.startswith("m=audio "):
             port = int(line.split()[1])
     return host, port
+
+
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "message":
+    print(write_message(sys.argv[2], sys.argv[3]))
