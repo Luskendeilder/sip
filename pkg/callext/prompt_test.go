@@ -424,6 +424,13 @@ func TestHangupMessageOnceThenTheCallEnds(t *testing.T) {
 	p.serve(says(store(t, dir, toneWav(lineSeconds)), "hangup"))
 	r, inner, l, closed := startCall(t, ext, conf, "SCL_1", 8000, p)
 
+	// The message's last frame has only just left the service when the player
+	// is done with it. The call must outlast that frame, or the far end loses
+	// the message's last word to the BYE.
+	require.Eventually(t, func() bool { return l.count(lineFrame) >= lineFrames-2 }, 5*time.Second, 2*time.Millisecond)
+	time.Sleep(hangupTail / 3)
+	require.False(t, ready(closed), "the call is not ended in the same instant as the last frame")
+
 	require.Eventually(t, func() bool { return ready(closed) }, 5*time.Second, 5*time.Millisecond,
 		"after the message the room tells the call it is gone")
 	runs := l.runs()

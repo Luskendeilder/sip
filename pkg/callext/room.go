@@ -23,6 +23,12 @@ const (
 	// maxRingback bounds the ringing tone. Nothing should ring for longer than
 	// the application keeps a caller queued (90 s today); this is a safety net.
 	maxRingback = 10 * time.Minute
+	// hangupTail is how long the service waits after the last frame of a
+	// "hangup" message before it ends the call. That frame has only just been
+	// handed to the leg, and the far end plays it a moment later (the network,
+	// and its own buffer): a BYE sent at once cuts the message's last word off
+	// in the caller's ear.
+	hangupTail = 300 * time.Millisecond
 	// ringVolume is the amplitude of the ringing tone, as LiveKit's own
 	// transfer tone uses.
 	ringVolume = math.MaxInt16 / 2
@@ -266,7 +272,8 @@ func (rb *ringback) stop() {
 // again, and so on. Each of those rings starts over with the tone, so the
 // message never follows straight on a cut-off tone as long as "every" ends in
 // the quiet part of a ring. With "hangup" the caller hears the message once,
-// and the player closes rb.over: the call is to end (see Closed).
+// and hangupTail later the player closes rb.over: the call is to end (see
+// Closed).
 //
 // A message file that cannot be used is reported once. With "wait" the caller
 // hears the tone alone for the rest of the wait. With "hangup" the call ends
@@ -307,6 +314,11 @@ func (r *room) playWaiting(ctx context.Context, rb *ringback) error {
 		}
 		rb.lines.Add(1)
 		if in.hangup {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(hangupTail): // the caller hears the last of it first
+			}
 			close(rb.over)
 			return nil
 		}
