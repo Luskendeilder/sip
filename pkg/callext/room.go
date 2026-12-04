@@ -255,7 +255,7 @@ func (rb *ringback) stop() {
 // It returns when ctx is cancelled, which is how the tone has always stopped.
 func (r *room) playWaiting(ctx context.Context, rb *ringback) error {
 	prompt := r.ext.prompt
-	line := prompt.framesFor(rb.leg.SampleRate())
+	line := prompt.framesFor(ctx, rb.leg.SampleRate())
 	if line == nil {
 		return tones.Play(ctx, rb.leg, ringVolume, tones.ETSIRinging)
 	}
@@ -291,9 +291,7 @@ func (r *room) startRingback(leg msdk.PCM16Writer) *ringback {
 		defer close(rb.played)
 		err := r.playWaiting(ctx, rb)
 		if err != nil && !errors.Is(err, context.Canceled) {
-			// The leg stopped taking audio, which is what a caller who hangs
-			// up looks like from here. The tone has always ended silently then.
-			r.log.Debugw("inbound ringback: the leg takes no more audio", "error", err)
+			r.log.Infow("inbound ringback: cannot play tone", "error", err)
 		}
 	}()
 	r.log.Infow("inbound ringback: started (until first subscribed track)")

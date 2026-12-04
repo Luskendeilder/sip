@@ -75,8 +75,8 @@ type TilbyderenConfig struct {
 // Like the tone, the line is written to the caller's SIP leg only. It is not
 // published to the room, so the agent and the recordings never get it.
 type InboundWaitPromptConfig struct {
-	// File is the path of the recording: Ogg Vorbis, mono, any sample rate
-	// (16 kHz is what a G.722 leg plays without resampling), at most 1 MiB.
+	// File is the path of the recording: Ogg Vorbis, mono, 8 to 48 kHz (16 kHz
+	// is all a phone line carries), at most one minute and 1 MiB.
 	//
 	// The file is looked at for every call and read again when it has
 	// changed, so the recording is replaced by replacing the file, with no
@@ -85,12 +85,15 @@ type InboundWaitPromptConfig struct {
 	//
 	// No file at the path means no line: callers hear the tone alone. That is
 	// the off switch. A file that cannot be used (not Ogg Vorbis, not mono,
-	// too large) is reported as an error in the log, once, and callers hear
-	// the tone alone until it is replaced.
+	// too long, too large) is reported as an error in the log, once, and
+	// callers hear the tone alone until it is replaced.
 	File string `yaml:"file"`
 
 	// After is how long the tone plays before the first line. Default 2s: the
 	// first ring (one second of tone) and one second of quiet.
+	//
+	// After and Every are written with a unit (2s, 20s). A bare number is
+	// refused when the config file is read, and the service does not start.
 	After time.Duration `yaml:"after"`
 
 	// Every is how long the tone plays between two lines. Default 20s: four

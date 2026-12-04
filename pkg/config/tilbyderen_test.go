@@ -29,4 +29,13 @@ inbound_wait_prompt:
 	var off Config
 	require.NoError(t, yaml.Unmarshal([]byte("inbound_ringback_until_subscribed: true\n"), &off))
 	require.Zero(t, off.InboundWaitPrompt, "without the key there is no prompt")
+
+	var fileOnly Config
+	require.NoError(t, yaml.Unmarshal([]byte("inbound_wait_prompt:\n  file: /prompts/inbound-wait.ogg\n"), &fileOnly))
+	require.Equal(t, InboundWaitPromptConfig{File: "/prompts/inbound-wait.ogg"}, fileOnly.InboundWaitPrompt,
+		"the file alone is enough: the times have defaults")
+
+	var noUnit Config
+	require.Error(t, yaml.Unmarshal([]byte("inbound_wait_prompt:\n  file: /prompts/inbound-wait.ogg\n  after: 2\n"), &noUnit),
+		"a time without a unit is refused, it is not read as nanoseconds")
 }
