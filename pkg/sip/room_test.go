@@ -352,6 +352,67 @@ func TestRoomCloseWaitsForReconnectSubscriptions(t *testing.T) {
 	}
 }
 
+// --- attributes hook (Tilbyderen fork) --------------------------------------
+
+// The attributes hook hears, through the pinned SDK's own callback path, of
+// every change to the room's own participant's attributes and of nobody
+// else's: the keys that changed, "" for a removed one, and the whole set.
+func TestRoomAttributesHook(t *testing.T) {
+	r := NewRoom(logger.NewTestLogger(t), &RoomStats{})
+	t.Cleanup(func() { _ = r.Close() })
+	type change struct{ changed, current map[string]string }
+	var got []change
+	r.SetAttributesHook(func(changed, current map[string]string) {
+		got = append(got, change{changed, current})
+	})
+
+	// Count every call the SDK makes, for any participant, so that the remote
+	// change below is known to have reached the room's callback.
+	cb := r.newRoomCallback(&config.Config{}, RoomConfig{})
+	var sdkCalls atomic.Int32
+	forward := cb.ParticipantCallback.OnAttributesChanged
+	cb.ParticipantCallback.OnAttributesChanged = func(changed map[string]string, p lksdk.Participant) {
+		sdkCalls.Add(1)
+		forward(changed, p)
+	}
+	sdk := lksdk.NewRoom(cb)
+	sdk.SetLogger(newRoomOverrideLogger(r.log))
+
+	local := func(version uint32, attrs map[string]string) *livekit.ParticipantInfo {
+		pi := testLocalInfo("PA_sip_1")
+		pi.Version, pi.Attributes = version, attrs
+		return pi
+	}
+	callID := map[string]string{livekit.AttrSIPCallID: "SCL_1"}
+	sdk.OnRoomJoined(testRoomInfo(), local(1, callID), testRemoteInfo(), &livekit.ServerInfo{}, nil)
+	require.Equal(t, []change{{callID, callID}}, got, "the join is the first change")
+
+	held := map[string]string{livekit.AttrSIPCallID: "SCL_1", "tilbyderen.hold": "xfer-1", "tilbyderen.hold_first": "10"}
+	sdk.OnParticipantUpdate([]*livekit.ParticipantInfo{local(2, held)})
+	require.Len(t, got, 2)
+	require.Equal(t, change{
+		changed: map[string]string{"tilbyderen.hold": "xfer-1", "tilbyderen.hold_first": "10"},
+		current: held,
+	}, got[1], "only the keys that changed, and the whole set")
+
+	sdk.OnParticipantUpdate([]*livekit.ParticipantInfo{local(3, held)})
+	require.Len(t, got, 2, "an update that changes no attribute is no change")
+
+	remote := testRemoteInfo()[0]
+	remote.Version, remote.Attributes = 1, map[string]string{"tilbyderen.hold": "xfer-9"}
+	before := sdkCalls.Load()
+	sdk.OnParticipantUpdate([]*livekit.ParticipantInfo{remote})
+	require.Equal(t, before+1, sdkCalls.Load(), "the SDK reports the remote participant's change")
+	require.Len(t, got, 2, "and the hook does not hear of it")
+
+	sdk.OnParticipantUpdate([]*livekit.ParticipantInfo{local(4, callID)})
+	require.Len(t, got, 3)
+	require.Equal(t, change{
+		changed: map[string]string{"tilbyderen.hold": "", "tilbyderen.hold_first": ""},
+		current: callID,
+	}, got[2], "removed keys come as empty values")
+}
+
 // A SIP peer can send any ptime, but every packet on the room track must be one 20 ms Opus frame.
 func TestOpusTrackWriterSends20msFrames(t *testing.T) {
 	const ptime = 30 * time.Millisecond

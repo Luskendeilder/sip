@@ -69,3 +69,30 @@ func TestInboundPromptsRefusals(t *testing.T) {
 		require.ErrorContains(t, yaml.Unmarshal([]byte(doc), &conf), c.why, c.name)
 	}
 }
+
+// The transfer hold has a key of its own, read and cleaned like the inbound
+// folder, and off when it is absent.
+func TestTransferHoldKey(t *testing.T) {
+	var conf Config
+	require.NoError(t, yaml.Unmarshal([]byte("transfer_hold:\n  dir: /prompts/./orgs/\n"), &conf))
+	require.Equal(t, TransferHoldConfig{Dir: "/prompts/orgs"}, conf.TransferHold)
+	require.Zero(t, conf.InboundPrompts.Dir, "the inbound messages stay off: the two keys do not depend on each other")
+
+	var off Config
+	require.NoError(t, yaml.Unmarshal([]byte("inbound_prompts:\n  dir: /prompts\n"), &off))
+	require.Zero(t, off.TransferHold.Dir, "without the key the hold is off, whatever inbound_prompts names")
+
+	var empty Config
+	require.NoError(t, yaml.Unmarshal([]byte("transfer_hold:\n  dir: \"\"\n"), &empty))
+	require.Zero(t, empty.TransferHold.Dir, "an empty folder switches the hold off")
+
+	for _, c := range []struct {
+		name, doc, why string
+	}{
+		{"a relative folder", "transfer_hold:\n  dir: prompts\n", `transfer_hold: dir "prompts" is not an absolute path`},
+		{"not a map", "transfer_hold: /prompts\n", "transfer_hold"},
+	} {
+		var bad Config
+		require.ErrorContains(t, yaml.Unmarshal([]byte(c.doc), &bad), c.why, c.name)
+	}
+}

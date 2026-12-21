@@ -2,6 +2,7 @@ package callext
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,9 +33,18 @@ type innerRoom struct {
 	closes     []livekit.DisconnectReason
 	connects   int
 	filter     func(identity string) bool
+	attrsHook  func(changed, current map[string]string)
 }
 
 func (f *innerRoom) SetSubscribeFilter(allow func(identity string) bool) { f.filter = allow }
+func (f *innerRoom) SetAttributesHook(fn func(changed, current map[string]string)) {
+	f.attrsHook = fn
+}
+
+// fire is LiveKit's room telling of a change to its participant's
+// attributes, as the SDK does: the keys that changed ("" for a removed one),
+// and the whole set as it is now.
+func (f *innerRoom) fire(changed, current map[string]string) { f.attrsHook(changed, current) }
 
 func newInnerRoom() *innerRoom {
 	return &innerRoom{subscribed: make(chan struct{}), gone: make(chan struct{}), joined: true}
@@ -88,8 +98,9 @@ type leg struct {
 	closes atomic.Int64
 
 	mu    sync.Mutex
-	kinds []byte      // every frame in order: toneFrame, lineFrame or quietFrame
-	sizes map[int]int // how many frames of each length
+	kinds []byte             // every frame in order: toneFrame, lineFrame or quietFrame
+	sizes map[int]int        // how many frames of each length
+	got   []msdk.PCM16Sample // every frame, as it was given
 }
 
 // What a frame is, told by how loud it is: the ringing tone is played at half
@@ -126,11 +137,19 @@ func (l *leg) WriteSample(s msdk.PCM16Sample) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.kinds = append(l.kinds, kind)
+	l.got = append(l.got, slices.Clone(s))
 	if l.sizes == nil {
 		l.sizes = make(map[int]int)
 	}
 	l.sizes[len(s)]++
 	return nil
+}
+
+// written is every frame the leg was given so far.
+func (l *leg) written() []msdk.PCM16Sample {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.got)
 }
 
 // count is how many frames of a kind the leg was given.

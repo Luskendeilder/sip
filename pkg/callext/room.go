@@ -69,7 +69,7 @@ type room struct {
 	call           *call     // set at Connect; nil when the call is not known
 	answeredAtOnce bool      // LiveKit asked whether to wait for a subscriber, and was told not to
 	attached       bool      // the leg's writer was handed over once; the tone is decided then
-	ring           *ringback // the ringing tone, while it plays
+	play           *playback // the waiting player or a transfer hold, while it holds the leg
 	closed         bool
 	statusOnce     sync.Once
 
@@ -97,15 +97,17 @@ func newRoom(ext *Extensions, inner sip.RoomInterface, log logger.Logger) *room 
 // transfer and the application subscribes the target itself.
 const ConsultMuteAttr = "tilbyderen.consult_mute"
 
-// subscribeFilterer is LiveKit's room as far as the warm-transfer guard needs
-// it: the one hook this fork keeps in pkg/sip/room.go.
-type subscribeFilterer interface {
+// roomHooks is LiveKit's room as far as the fork's hooks in pkg/sip/room.go
+// go: the warm-transfer guard and the transfer hold. LiveKit's SDK takes its
+// callbacks only when the room is made, so both are set before the join.
+type roomHooks interface {
 	SetSubscribeFilter(allow func(identity string) bool)
+	SetAttributesHook(fn func(changed, current map[string]string))
 }
 
 // guardConsult applies ConsultMuteAttr. It runs before the room is joined, so
 // no track can be subscribed to before the guard is in place.
-func (r *room) guardConsult(attrs map[string]string) {
+func (r *room) guardConsult(inner roomHooks, attrs map[string]string) {
 	list := attrs[ConsultMuteAttr]
 	if list == "" {
 		return
@@ -116,22 +118,22 @@ func (r *room) guardConsult(attrs map[string]string) {
 			muted[id] = struct{}{}
 		}
 	}
-	inner, ok := r.RoomInterface.(subscribeFilterer)
-	if !ok {
-		r.log.Errorw("call extensions: this room cannot filter subscriptions; the warm-transfer guard is off for it", nil,
-			"attribute", ConsultMuteAttr, "value", list)
-		return
-	}
 	inner.SetSubscribeFilter(func(identity string) bool {
 		_, no := muted[identity]
 		return !no
 	})
 }
 
-// Connect joins the room. First it finds the call this room belongs to and
-// puts the warm-transfer guard in place.
+// Connect joins the room. First it finds the call this room belongs to, puts
+// the warm-transfer guard in place and starts listening for a transfer hold.
 func (r *room) Connect(ctx context.Context, conf *config.Config, rconf sip.RoomConfig) error {
-	r.guardConsult(rconf.Participant.Attributes)
+	if inner, ok := r.RoomInterface.(roomHooks); ok {
+		r.guardConsult(inner, rconf.Participant.Attributes)
+		inner.SetAttributesHook(r.onAttributes)
+	} else {
+		r.log.Errorw("call extensions: this room has none of the fork's hooks; the warm-transfer guard and the transfer hold are off for it", nil,
+			"attribute", ConsultMuteAttr, "value", rconf.Participant.Attributes[ConsultMuteAttr])
+	}
 	id := rconf.Participant.Attributes[livekit.AttrSIPCallID]
 	c := r.ext.lookup(id)
 	if c == nil {
@@ -204,17 +206,20 @@ func (r *room) Subscribed() <-chan struct{} {
 // silence frames and the tone do not interleave. Neither the tone nor the
 // message is published to the room: recordings and the agent hear nothing of
 // them.
+//
+// A transfer hold holds the leg the same way (see onAttributes). A writer
+// handed over while the tone or a hold plays stops it: the new writer goes to
+// the room.
 func (r *room) WriteOutboundAudioTo(w msdk.PCM16Writer) msdk.PCM16Writer {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if rb := r.ring; rb != nil {
-		// The output changes hands while the tone plays. To the caller of this
-		// method the writer in place is the one the tone holds.
-		r.ring = nil
-		rb.stop()
+	if r.play != nil {
+		// The output changes hands while a player holds the leg. To the
+		// caller of this method the writer in place is the one the player
+		// holds.
+		leg := r.endPlayLocked("output-changed")
 		r.RoomInterface.WriteOutboundAudioTo(w)
-		r.logStopped(rb, "output-changed")
-		return rb.leg
+		return leg
 	}
 	first := w != nil && !r.attached
 	if w != nil {
@@ -224,7 +229,7 @@ func (r *room) WriteOutboundAudioTo(w msdk.PCM16Writer) msdk.PCM16Writer {
 		return r.RoomInterface.WriteOutboundAudioTo(w)
 	}
 	old := r.RoomInterface.WriteOutboundAudioTo(nil)
-	r.ring = r.startRingback(w)
+	r.play = r.startRingback(w)
 	return old
 }
 
@@ -240,23 +245,44 @@ func (r *room) shouldRingLocked() bool {
 	}
 }
 
-// ringback is one playing of the ringing tone, and of the message between
-// rings, into a call's SIP leg.
-type ringback struct {
-	leg     msdk.PCM16Writer // the leg's writer, kept from the room while the tone plays
+// The two players that can hold a call's leg, named as their log lines are.
+const (
+	kindRingback = "inbound ringback" // the ringing tone, and the message between rings
+	kindHold     = "transfer hold"    // the waiting music and message of a transfer hold
+)
+
+// playback is one player at work in a call's SIP leg: the ringing tone of an
+// inbound call that waits, or a transfer hold. While it plays it holds the
+// leg, and the room's mixer does not write to it. A call has one at a time
+// (room.play).
+type playback struct {
+	kind    string
+	token   string           // the hold's token; "" for the ringing tone
+	leg     msdk.PCM16Writer // the leg's writer, kept from the room while the player plays
 	started time.Time
 	cancel  context.CancelFunc
 	played  chan struct{} // closed when the player has written its last frame
-	over    chan struct{} // closed by the player when the call is to end: a "hangup" message is done
+	over    chan struct{} // closed by the player when it ends by itself: a "hangup" message is done, or a hold cannot go on
 	lines   atomic.Int32  // how many times the message was played to its end
 }
 
-// stop ends the tone and the line, and returns once no further frame can
-// reach the leg, so that a late frame never lands on top of the agent's first
-// words.
-func (rb *ringback) stop() {
-	rb.cancel()
-	<-rb.played
+// endPlayLocked stops the player that holds the leg, logs why, and returns
+// the leg for the caller to hand on. It returns once no further frame can
+// reach the leg, so that a late frame never lands on top of the first words
+// from the room. The caller holds r.mu, and a player plays.
+func (r *room) endPlayLocked(reason string) msdk.PCM16Writer {
+	pb := r.play
+	r.play = nil
+	pb.cancel()
+	<-pb.played
+	afterMs := time.Since(pb.started).Milliseconds()
+	switch pb.kind {
+	case kindHold:
+		r.log.Infow("transfer hold: stopped", "token", pb.token, "reason", reason, "afterMs", afterMs, "messages", pb.lines.Load())
+	default:
+		r.log.Infow("inbound ringback: stopped", "reason", reason, "afterMs", afterMs, "lines", pb.lines.Load())
+	}
+	return pb.leg
 }
 
 // playWaiting is what the caller hears until someone is in the room: the
@@ -283,7 +309,7 @@ func (rb *ringback) stop() {
 // It returns when ctx is cancelled, which is how the tone has always stopped,
 // whatever it is doing then: ringing, reading the file, or in the middle of
 // the message.
-func (r *room) playWaiting(ctx context.Context, rb *ringback) error {
+func (r *room) playWaiting(ctx context.Context, rb *playback) error {
 	p := r.ext.prompts
 	if p == nil {
 		return tones.Play(ctx, rb.leg, ringVolume, tones.ETSIRinging)
@@ -440,9 +466,9 @@ func ringFor(ctx context.Context, leg msdk.PCM16Writer, d time.Duration) error {
 	return err
 }
 
-func (r *room) startRingback(leg msdk.PCM16Writer) *ringback {
+func (r *room) startRingback(leg msdk.PCM16Writer) *playback {
 	ctx, cancel := context.WithCancel(context.Background())
-	rb := &ringback{leg: leg, started: time.Now(), cancel: cancel, played: make(chan struct{}), over: make(chan struct{})}
+	rb := &playback{kind: kindRingback, leg: leg, started: time.Now(), cancel: cancel, played: make(chan struct{}), over: make(chan struct{})}
 	go func() {
 		defer close(rb.played)
 		err := r.playWaiting(ctx, rb)
@@ -462,17 +488,14 @@ func (r *room) startRingback(leg msdk.PCM16Writer) *ringback {
 		case <-time.After(maxRingback):
 			reason = "max-duration"
 		case <-ctx.Done():
-			return // stopped by a change of output, or by the call closing
+			return // stopped by a change of output, by a transfer hold, or by the call closing
 		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.ring != rb {
+		if r.play != rb {
 			return
 		}
-		r.ring = nil
-		rb.stop()
-		r.RoomInterface.WriteOutboundAudioTo(rb.leg)
-		r.logStopped(rb, reason)
+		r.RoomInterface.WriteOutboundAudioTo(r.endPlayLocked(reason))
 		if reason == "hangup" {
 			// Only here, and only once: someone who arrived first has taken
 			// the leg, and then the call goes on.
@@ -534,19 +557,15 @@ func (r *room) ClosedReason() livekit.DisconnectReason {
 	}
 }
 
-func (r *room) logStopped(rb *ringback, reason string) {
-	r.log.Infow("inbound ringback: stopped", "reason", reason, "afterMs", time.Since(rb.started).Milliseconds(),
-		"lines", rb.lines.Load())
-}
-
 func (r *room) Close() error {
 	return r.CloseWithReason(livekit.DisconnectReason_UNKNOWN_REASON)
 }
 
 // CloseWithReason is how a call leaves its room.
 //
-// A ringing tone still playing is stopped, and the leg's writer goes back to
-// the room, which closes it as it closes every writer it holds.
+// A ringing tone or a transfer hold still playing is stopped, and the leg's
+// writer goes back to the room, which closes it as it closes every writer it
+// holds.
 //
 // An outbound leg that ended on a SIP final response first leaves that
 // response behind as participant attributes (see leaveFinalStatus).
@@ -556,11 +575,8 @@ func (r *room) CloseWithReason(reason livekit.DisconnectReason) error {
 		close(r.leaving)
 	}
 	r.closed = true
-	if rb := r.ring; rb != nil {
-		r.ring = nil
-		rb.stop()
-		r.RoomInterface.WriteOutboundAudioTo(rb.leg)
-		r.logStopped(rb, "call-ended")
+	if r.play != nil {
+		r.RoomInterface.WriteOutboundAudioTo(r.endPlayLocked("call-ended"))
 	}
 	r.mu.Unlock()
 	r.statusOnce.Do(r.leaveFinalStatus)

@@ -152,10 +152,10 @@ func startCall(t *testing.T, ext *Extensions, conf *config.Config, id string, ra
 func linesPlayed(r *room) int32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.ring == nil {
+	if r.play == nil {
 		return -1
 	}
-	return r.ring.lines.Load()
+	return r.play.lines.Load()
 }
 
 // kinds is the leg's runs as a string of their kinds ("tlt").
@@ -167,8 +167,8 @@ func kinds(runs []run) string {
 	return b.String()
 }
 
-// ourGoroutines counts the goroutines that run code of a room or of a message
-// read.
+// ourGoroutines counts the goroutines that run code of a room or of a sound
+// file's read.
 func ourGoroutines() int {
 	buf := make([]byte, 1<<20)
 	for {
@@ -181,7 +181,7 @@ func ourGoroutines() int {
 	}
 	count := 0
 	for _, g := range strings.Split(string(buf), "\n\n") {
-		if strings.Contains(g, "callext.(*room)") || strings.Contains(g, "callext.(*prompts)") {
+		if strings.Contains(g, "callext.(*room)") || strings.Contains(g, "callext.(*prompts)") || strings.Contains(g, "callext.loadClip") {
 			count++
 		}
 	}
@@ -290,7 +290,7 @@ func TestWhyAMessageFileIsRefused(t *testing.T) {
 		{"61 seconds", toneWav(61), "more than the 1920044"},
 	} {
 		require.NoError(t, os.WriteFile(path, c.file, 0o644), c.name)
-		line, err := readPrompt(path)
+		line, err := readPrompt(path, maxPromptSamples)
 		require.ErrorContains(t, err, c.why, c.name)
 		require.Nil(t, line, c.name)
 	}
@@ -299,22 +299,47 @@ func TestWhyAMessageFileIsRefused(t *testing.T) {
 	// and exactly sixty seconds of samples.
 	for _, n := range []int{16000, 960000} {
 		require.NoError(t, os.WriteFile(path, canonicalHeader(2*n).file(toneSamples(n)), 0o644))
-		line, err := readPrompt(path)
+		line, err := readPrompt(path, maxPromptSamples)
 		require.NoError(t, err, "%d samples", n)
 		require.Len(t, line, n)
 	}
 
 	// The good file: its samples, as written.
 	require.NoError(t, os.WriteFile(path, toneWav(2), 0o644))
-	line, err := readPrompt(path)
+	line, err := readPrompt(path, maxPromptSamples)
 	require.NoError(t, err)
 	require.Len(t, line, 32000)
 	require.Equal(t, int16(binary.LittleEndian.Uint16(data[2*5:])), line[5])
 
-	_, err = readPrompt(filepath.Join(dir, "not-there.wav"))
+	_, err = readPrompt(filepath.Join(dir, "not-there.wav"), maxPromptSamples)
 	require.ErrorIs(t, err, fs.ErrNotExist)
-	_, err = readPrompt(dir)
+	_, err = readPrompt(dir, maxPromptSamples)
 	require.ErrorContains(t, err, "not a regular file")
+}
+
+// The length a file may have is the caller's: sixty seconds for a message,
+// three minutes for a transfer hold's music.
+func TestTheLongestSoundDependsOnItsUse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sound.wav")
+	require.NoError(t, os.WriteFile(path, toneWav(61), 0o644))
+	_, err := readPrompt(path, maxPromptSamples)
+	require.ErrorContains(t, err, "the file is 1952044 bytes, more than the 1920044 of 60 seconds of sound", "as a message")
+	line, err := readPrompt(path, maxMusicSamples)
+	require.NoError(t, err, "as music")
+	require.Len(t, line, 61*promptRate)
+
+	for _, n := range []int{maxMusicSamples, maxMusicSamples + 1} {
+		require.NoError(t, os.WriteFile(path, canonicalHeader(2*n).file(toneSamples(n)), 0o644))
+		_, err = readPrompt(path, maxMusicSamples)
+		if n == maxMusicSamples {
+			require.NoError(t, err, "exactly three minutes")
+		} else {
+			require.ErrorContains(t, err, "more than the 5760044 of 180 seconds of sound", "three minutes and a sample")
+		}
+	}
+	// Bytes given to decodePrompt directly are held to the same limit.
+	_, err = decodePrompt(toneWav(61), maxPromptSamples)
+	require.ErrorContains(t, err, "the file is more than 1920044 bytes")
 }
 
 // A name that leads out of the folder is refused before anything is read,
@@ -561,10 +586,10 @@ func TestASellerArrivesWhileTheFileIsRead(t *testing.T) {
 			reading, release := make(chan struct{}, 1), make(chan struct{})
 			letGo := sync.OnceFunc(func() { close(release) })
 			t.Cleanup(letGo)
-			ext.prompts.read = func(path string) (msdk.PCM16Sample, error) {
+			ext.prompts.read = func(path string, maxSamples int) (msdk.PCM16Sample, error) {
 				reading <- struct{}{}
 				<-release // this read does not come back until the test says so
-				return readPrompt(path)
+				return readPrompt(path, maxSamples)
 			}
 			p := &participant{}
 			p.serve(says(store(t, dir, toneWav(lineSeconds)), then))
@@ -708,7 +733,7 @@ func TestTheMessageIsPlayedAtTheLegsSampleRate(t *testing.T) {
 // cannot work with, so such a rate must be refused before it is asked. That
 // this test ends at all is the proof.
 func TestRatesTheResamplerCannotTakeNeverReachIt(t *testing.T) {
-	line, err := decodePrompt(toneWav(lineSeconds))
+	line, err := decodePrompt(toneWav(lineSeconds), maxPromptSamples)
 	require.NoError(t, err)
 	for _, c := range [][2]int{{0, 8000}, {-1, 8000}, {promptRate, 0}, {promptRate, 49}, {1 << 40, 8000}, {promptRate, 96000}, {4000, promptRate}} {
 		frames, err := cutFrames(line, c[0], c[1])

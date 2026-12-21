@@ -258,6 +258,9 @@ type Room struct {
 	// subscribeFilter, when set, is asked before the room subscribes to a
 	// remote participant's audio. Tilbyderen fork, see SetSubscribeFilter.
 	subscribeFilter func(identity string) bool
+	// attributesHook, when set, is told of every change to the attributes of
+	// the room's own participant. Tilbyderen fork, see SetAttributesHook.
+	attributesHook func(changed, current map[string]string)
 }
 
 type ParticipantConfig struct {
@@ -395,6 +398,15 @@ func (r *Room) subscribeTo(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemotePa
 // Connect. Tilbyderen fork: pkg/callext builds the warm-transfer guard on it.
 func (r *Room) SetSubscribeFilter(allow func(identity string) bool) {
 	r.subscribeFilter = allow
+}
+
+// SetAttributesHook makes the room tell fn of every change to the attributes
+// of its own participant: the keys that changed ("" for one that was removed),
+// and the whole set as it is now. Call it before Connect: the SDK takes its
+// callbacks only when the room is made. Tilbyderen fork: pkg/callext builds the
+// transfer hold on it.
+func (r *Room) SetAttributesHook(fn func(changed, current map[string]string)) {
+	r.attributesHook = fn
 }
 
 func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfig) error {
@@ -594,6 +606,15 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 			},
 			OnTrackUnsubscribed: func(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 				r.roomLog.Infow("track unsubscribed", "participant", rp.Identity(), "participantID", rp.SID(), "trackID", track.ID(), "trackName", pub.Name())
+			},
+			// Tilbyderen fork, see SetAttributesHook. The SDK calls this for
+			// every participant in the room; only our own is passed on. The
+			// current set comes from the participant the SDK hands over: at
+			// the join this runs before the room is stored.
+			OnAttributesChanged: func(changed map[string]string, p lksdk.Participant) {
+				if _, own := p.(*lksdk.LocalParticipant); own && r.attributesHook != nil {
+					r.attributesHook(changed, p.Attributes())
+				}
 			},
 		},
 		// The SDK reports the start of a resume with OnSignalReconnecting and the

@@ -66,6 +66,11 @@ type TilbyderenConfig struct {
 	// folder is named. See InboundPromptsConfig and pkg/callext (room.playWaiting).
 	InboundPrompts InboundPromptsConfig `yaml:"inbound_prompts"`
 
+	// TransferHold plays the organisation's waiting music and recorded message
+	// to a customer whom a warm transfer holds. Off when no folder is named.
+	// See TransferHoldConfig and pkg/callext (hold.go).
+	TransferHold TransferHoldConfig `yaml:"transfer_hold"`
+
 	// EventStream writes every signaling event and every call record update
 	// of this node to a Redis stream. See pkg/eventsink. Off by default.
 	EventStream EventStreamConfig `yaml:"event_stream"`
@@ -157,6 +162,48 @@ func (c *InboundPromptsConfig) UnmarshalYAML(node *yaml.Node) error {
 			return fmt.Errorf("inbound_prompts: every is %s, it must be %s to %s", *raw.Every, minInboundPromptEvery, maxInboundPromptEvery)
 		}
 		out.Every = *raw.Every
+	}
+	*c = out
+	return nil
+}
+
+// TransferHoldConfig is where the sound files of a warm transfer's hold are:
+// the waiting music and the recorded message that a customer hears while the
+// seller talks to the transfer target.
+//
+// The application starts and ends a hold in five attributes of the customer's
+// own participant (pkg/callext, HoldAttr and the four after it), in the same
+// request that stops the customer hearing the room. The sound is written to
+// the customer's SIP leg only. It is not published to the room, so the seller,
+// the target and the recordings never get it.
+type TransferHoldConfig struct {
+	// Dir is the folder the application writes the sound files into, one
+	// subfolder per organisation, mounted read-only. It must be an absolute
+	// path. It need not exist when the service starts: a hold whose file
+	// cannot be read is refused, and the log says why.
+	//
+	// Empty or absent means no hold sound: every hold is refused, and the
+	// customer hears silence, as without this key. The key does not depend on
+	// the inbound keys, and inbound_prompts.dir is never used in its place.
+	Dir string `yaml:"dir"`
+}
+
+// UnmarshalYAML reads the key and refuses a folder that is not an absolute
+// path, so that a mistake stops the service at startup instead of showing up
+// as silence in a held customer's ear.
+func (c *TransferHoldConfig) UnmarshalYAML(node *yaml.Node) error {
+	var raw struct {
+		Dir string `yaml:"dir"`
+	}
+	if err := node.Decode(&raw); err != nil {
+		return fmt.Errorf("transfer_hold: %w", err)
+	}
+	out := TransferHoldConfig{Dir: raw.Dir}
+	if out.Dir != "" {
+		if !filepath.IsAbs(out.Dir) {
+			return fmt.Errorf("transfer_hold: dir %q is not an absolute path", out.Dir)
+		}
+		out.Dir = filepath.Clean(out.Dir)
 	}
 	*c = out
 	return nil

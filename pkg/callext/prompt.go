@@ -48,13 +48,12 @@ const (
 	// The application counts a message's length in samples (inspectPromptWav
 	// in apps/server/src/data/inboundLine.ts) and takes one to sixty seconds
 	// of them: 16,000 to 960,000 samples, so a file of at most 1,920,044
-	// bytes.
+	// bytes. The music of a transfer hold may be longer (maxMusicSamples).
 	minPromptSamples = promptRate
 	maxPromptSamples = 60 * promptRate
-	maxPromptFile    = promptHeaderBytes + maxPromptSamples*2
 
 	// The resampler is asked only for rates it is known to take (see
-	// cutFrames).
+	// cutFrames and playHold).
 	minPromptRate = 8000
 	maxPromptRate = 48000
 )
@@ -108,7 +107,7 @@ type prompts struct {
 
 	// read reads a message file. A field so that a test can stand in for a
 	// slow disk.
-	read func(path string) (msdk.PCM16Sample, error)
+	read func(path string, maxSamples int) (msdk.PCM16Sample, error)
 }
 
 // newPrompts returns nil when no folder is named, or when there is no ringing
@@ -135,61 +134,69 @@ func newPrompts(conf config.InboundPromptsConfig, ringback bool, log logger.Logg
 	return p
 }
 
-// path is where a message file named by an instruction is. A name that leads
-// outside the folder is refused, whatever the pattern already excludes.
-func (p *prompts) path(rel string) (string, error) {
-	path := filepath.Join(p.dir, filepath.FromSlash(rel))
-	inside, err := filepath.Rel(p.dir, path)
+// clipPath is where a sound file named by the application is: rel, inside
+// dir. A name that leads outside the folder is refused, whatever the pattern
+// of the attribute already excludes.
+func clipPath(dir, rel string) (string, error) {
+	path := filepath.Join(dir, filepath.FromSlash(rel))
+	inside, err := filepath.Rel(dir, path)
 	if err != nil || inside == "." || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
 		return "", errors.New("the file is not inside the folder")
 	}
 	return path, nil
 }
 
-// load returns a message as 20 ms frames at the sample rate of a leg.
-//
-// The file is read and fitted to the leg on a goroutine of its own, and load
-// gives up, with ctx's error, when ctx ends first. Whoever ends a caller's
-// wait holds the call's lock until the player has returned, and must never
-// wait for a disk or a resampler. The goroutine ends on its own: the read is
-// bounded, and its result goes to a buffered channel nobody needs to take.
+// load returns a message as 20 ms frames at the sample rate of a leg. The
+// file is read off the player's goroutine (see loadClip); fitting it to the
+// leg is a few milliseconds of the player's own work.
 func (p *prompts) load(ctx context.Context, rel string, rate int) ([]msdk.PCM16Sample, error) {
+	line, err := loadClip(ctx, p.read, p.dir, rel, maxPromptSamples)
+	if err != nil {
+		return nil, err
+	}
+	return cutFrames(line, promptRate, rate)
+}
+
+// loadClip reads the sound file rel in dir, of at most maxSamples samples,
+// and returns its samples at promptRate.
+//
+// The file is read on a goroutine of its own, and loadClip gives up, with
+// ctx's error, when ctx ends first. Whoever ends a caller's wait or a hold
+// holds the call's lock until the player has returned, and must never wait
+// for a disk. The goroutine ends on its own: the read is bounded, and its
+// result goes to a buffered channel nobody needs to take.
+func loadClip(ctx context.Context, read func(path string, maxSamples int) (msdk.PCM16Sample, error), dir, rel string, maxSamples int) (msdk.PCM16Sample, error) {
 	type result struct {
-		frames []msdk.PCM16Sample
-		err    error
+		clip msdk.PCM16Sample
+		err  error
 	}
 	done := make(chan result, 1)
 	go func() {
-		path, err := p.path(rel)
+		path, err := clipPath(dir, rel)
 		if err != nil {
 			done <- result{err: err}
 			return
 		}
-		line, err := p.read(path)
-		if err != nil {
-			done <- result{err: err}
-			return
-		}
-		frames, err := cutFrames(line, promptRate, rate)
-		done <- result{frames: frames, err: err}
+		clip, err := read(path, maxSamples)
+		done <- result{clip: clip, err: err}
 	}()
 	select {
 	case res := <-done:
-		return res.frames, res.err
+		return res.clip, res.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-// readPrompt reads a message file and returns its samples. It takes exactly
-// the file the application writes, and refuses anything else for a reason it
-// names: the service reads the samples straight after byte 44, so a file that
-// only resembles one would be played as noise.
+// readPrompt reads a sound file of at most maxSamples samples and returns
+// them. It takes exactly the file the application writes, and refuses
+// anything else for a reason it names: the service reads the samples straight
+// after byte 44, so a file that only resembles one would be played as noise.
 //
 // The size is looked at before anything is read, and no more than the largest
-// file the application writes is ever read, whatever the file grows to
-// meanwhile.
-func readPrompt(path string) (msdk.PCM16Sample, error) {
+// file of maxSamples is ever read, whatever the file grows to meanwhile.
+func readPrompt(path string, maxSamples int) (msdk.PCM16Sample, error) {
+	maxFile := int64(promptHeaderBytes + 2*maxSamples)
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -197,25 +204,26 @@ func readPrompt(path string) (msdk.PCM16Sample, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("not a regular file")
 	}
-	if info.Size() > maxPromptFile {
-		return nil, fmt.Errorf("the file is %d bytes, more than the %d of a message of sixty seconds", info.Size(), maxPromptFile)
+	if info.Size() > maxFile {
+		return nil, fmt.Errorf("the file is %d bytes, more than the %d of %d seconds of sound", info.Size(), maxFile, maxSamples/promptRate)
 	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxPromptFile+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxFile+1))
 	if err != nil {
 		return nil, err
 	}
-	return decodePrompt(data)
+	return decodePrompt(data, maxSamples)
 }
 
-// decodePrompt checks a message file's bytes and returns its samples.
-func decodePrompt(data []byte) (msdk.PCM16Sample, error) {
-	if len(data) > maxPromptFile {
-		return nil, fmt.Errorf("the file is more than %d bytes", maxPromptFile)
+// decodePrompt checks a sound file's bytes, of at most maxSamples samples,
+// and returns its samples.
+func decodePrompt(data []byte, maxSamples int) (msdk.PCM16Sample, error) {
+	if maxFile := promptHeaderBytes + 2*maxSamples; len(data) > maxFile {
+		return nil, fmt.Errorf("the file is more than %d bytes", maxFile)
 	}
 	if len(data) < promptHeaderBytes {
 		return nil, fmt.Errorf("the file is %d bytes, shorter than the %d-byte header", len(data), promptHeaderBytes)
@@ -249,10 +257,10 @@ func decodePrompt(data []byte) (msdk.PCM16Sample, error) {
 	}
 	samples := dataBytes / 2
 	if samples < minPromptSamples {
-		return nil, fmt.Errorf("the message has %d samples, less than the %d of one second", samples, minPromptSamples)
+		return nil, fmt.Errorf("the sound has %d samples, less than the %d of one second", samples, minPromptSamples)
 	}
-	if samples > maxPromptSamples {
-		return nil, fmt.Errorf("the message has %d samples, more than the %d of sixty seconds", samples, maxPromptSamples)
+	if samples > maxSamples {
+		return nil, fmt.Errorf("the sound has %d samples, more than the %d of %d seconds", samples, maxSamples, maxSamples/promptRate)
 	}
 	line := make(msdk.PCM16Sample, samples)
 	for i := range line {
