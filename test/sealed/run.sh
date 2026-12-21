@@ -14,7 +14,7 @@ set -euo pipefail
 
 H="$(cd "$(dirname "$0")" && pwd)"
 IMAGE="${IMAGE:?set IMAGE to the livekit-sip image to test}"
-LIVEKIT_IMAGE="${LIVEKIT_IMAGE:-livekit/livekit-server:v1.13.7}"
+LIVEKIT_IMAGE="${LIVEKIT_IMAGE:-livekit/livekit-server:v1.13.11}"
 P="${PREFIX:-sipseal}"
 NET="$P-net"
 OUT="${OUT:-$H/out}"
@@ -59,6 +59,8 @@ inbound_prompts:
   dir: /prompts
   after: 2s
   every: 20s
+transfer_hold:
+  dir: /prompts
 logging:
   level: info
   json: true
@@ -104,22 +106,28 @@ run_py "$P-carrier" fake_carrier.py
 run_py "$P-carrier0" fake_carrier.py -e CARRIER_DELAY_MS=0
 docker run -d --name "$P-lk" --network "$NET" -v "$OUT/livekit.yaml:/livekit.yaml:ro" "$LIVEKIT_IMAGE" --config /livekit.yaml >/dev/null
 sleep 4
-# The messages of inbound_prompts are files in a folder the application writes
-# and the image mounts read-only, as in production: one organisation's
-# subfolder, one file named by its SHA-256, written here as the application
-# writes it (three seconds of 1600 Hz, so that it can be told from the ringing
-# tone and from every stand-in). The driver names it to the calls.
+# The messages of inbound_prompts, and the waiting music and message of
+# transfer_hold, are files in a folder the application writes and the image
+# mounts read-only, as in production: one organisation's subfolder, one file
+# per sound named by its SHA-256, written here as the application writes them
+# (the message: three seconds of 1600 Hz, so that it can be told from the
+# ringing tone and from every stand-in; the music: four seconds of 1150 Hz,
+# then four of 1450 Hz). The driver names them to the calls.
 rm -rf "$OUT/prompts"
 mkdir -p "$OUT/prompts"
 PROMPT_FILE="$(docker run --rm --network none --user "$(id -u):$(id -g)" -v "$OUT/prompts:/prompts" -v "$H/tonelib.py:/tonelib.py:ro" \
   "$PY" python /tonelib.py message /prompts org-seal-1)"
+HOLD_MUSIC_FILE="$(docker run --rm --network none --user "$(id -u):$(id -g)" -v "$OUT/prompts:/prompts" -v "$H/tonelib.py:/tonelib.py:ro" \
+  "$PY" python /tonelib.py music /prompts org-seal-1)"
 echo "$PROMPT_FILE" > "$OUT/prompt-file.txt"
+echo "$HOLD_MUSIC_FILE" > "$OUT/hold-music-file.txt"
 docker run -d --name "$P-sip" --network "$NET" -v "$OUT/sip.yaml:/sip/config.yaml:ro" -v "$OUT/prompts:/prompts:ro" "$IMAGE" >/dev/null
 sleep 6
 
-echo "### placing test calls (about three minutes)"
+echo "### placing test calls (about five minutes)"
 docker run --rm --name "$P-driver" --network "$NET" \
   -e LK_HOST="$P-lk" -e SIP_HOST="$P-sip" -e CARRIER_HOST="$P-carrier" -e PROMPT_FILE="$PROMPT_FILE" \
+  -e HOLD_MUSIC_FILE="$HOLD_MUSIC_FILE" \
   -v "$H/drive.py:/x.py:ro" -v "$H/tonelib.py:/tonelib.py:ro" "$PY" python -u /x.py > "$OUT/driver.log" 2>&1 || echo "driver exit code $?" >> "$OUT/driver.log"
 sleep 2
 

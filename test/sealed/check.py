@@ -55,7 +55,7 @@ check("inbound 180 and 200 carry the user part",
       len(re.findall(r"inbound [\w-]+: \+[0-9.]+s SIP/2.0 (?:180|200)[^\n]*contact=<sip:u0047test@", driver)) >= 2)
 
 print("== inbound: answer at once, with ringback")
-INBOUND = ("inbound-caller", "in-wait", "in-hangup", "in-late", "in-missing")
+INBOUND = ("inbound-caller", "in-wait", "in-hangup", "in-late", "in-missing", "in-hold")
 
 
 def answered_after(label):
@@ -72,11 +72,11 @@ check("the ringing tone was played once for each inbound call, and for no outbou
       sip.count("inbound ringback: started") == len(INBOUND), "%d times" % sip.count("inbound ringback: started"))
 
 
-def log_lines(msg):
-    """The service's JSON log lines with this message."""
+def log_lines(*msgs):
+    """The service's JSON log lines with one of these messages, in the order they were written."""
     found = []
     for line in sip.splitlines():
-        if '"msg":"%s"' % msg in line and "{" in line:
+        if any('"msg":"%s"' % msg in line for msg in msgs) and "{" in line:
             try:
                 found.append(json.loads(line[line.index("{"):]))
             except ValueError:
@@ -86,9 +86,9 @@ def log_lines(msg):
 
 stops = log_lines("inbound ringback: stopped")
 reasons = collections.Counter((s.get("reason"), s.get("lines")) for s in stops)
-check("the waits ended as each call should: two because the other party arrived (one after a message), "
+check("the waits ended as each call should: three because the other party arrived (one after a message), "
       "two after a message with \"hangup\", one at once for a message that is not there",
-      reasons == collections.Counter({("subscribed", 0): 1, ("subscribed", 1): 1, ("hangup", 1): 2, ("hangup", 0): 1}),
+      reasons == collections.Counter({("subscribed", 0): 2, ("subscribed", 1): 1, ("hangup", 1): 2, ("hangup", 0): 1}),
       "%s" % dict(reasons))
 
 print("== sound on the inbound call with no instruction")
@@ -109,9 +109,9 @@ def first(windows, freq, start=0):
     return next((t for t, freqs in windows if t >= start and freq in freqs), None)
 
 
-def last(windows, freq):
-    """When `freq` was last heard (ms), or None."""
-    return next((t for t, freqs in reversed(windows) if freq in freqs), None)
+def last(windows, freq, start=0, end=float("inf")):
+    """When `freq` was last heard (ms) between `start` and `end`, or None."""
+    return next((t for t, freqs in reversed(windows) if start <= t < end and freq in freqs), None)
 
 
 def stamp(text, what):
@@ -286,6 +286,185 @@ check("in sound: it does hear the other consult leg", heard(muted_far, 1300) >= 
 check("in sound: a consult leg without the attribute hears the customer", heard(control_far, 600) >= 3,
       "%d windows" % heard(control_far, 600))
 
+print("== warm transfer: waiting music and a message for the held customer (transfer_hold)")
+# drive.py holds the customer of predial-holdcust the way the application
+# does, four times: xfer-A with music and a message (the message 3 s in, then
+# after every 5 s of music), sent again a second later, released at 16 s;
+# xfer-A again, released 100 ms later and held again 100 ms after that (a
+# failed commit), released 6 s later; then xfer-B, a second transfer, during
+# which the customer's far end hangs up. The music is 4 s of 1150 Hz then 4 s
+# of 1450 Hz, the message 3 s of 1600 Hz; the customer's far end sends 600 Hz
+# and the seller's 1000 Hz. A window is stamped when its 200 ms have been
+# received, so a sound heard within a second is stamped by 1.2 s.
+HOLD_SOUNDS = (1150, 1450, 1600)
+MUSIC_FILE, MESSAGE_FILE = read("hold-music-file.txt").strip(), read("prompt-file.txt").strip()
+hold_log = log_lines("transfer hold: started", "transfer hold: stopped")
+
+
+def story(token):
+    """What the service's log says happened to one hold, in order: "started", or why it stopped."""
+    return ["started" if s.get("msg") == "transfer hold: started" else s.get("reason")
+            for s in hold_log if s.get("token") == token]
+
+
+def hold_stops(token):
+    """The service's stop lines for one hold, in order."""
+    return [s for s in hold_log if s.get("token") == token and s.get("msg") == "transfer hold: stopped"]
+
+
+check("LiveKit took every hold and release (permission and attributes in one request)",
+      bool(re.search(r"holdcust: hold A1 xfer-A set t=", driver))
+      and not re.search(r"(?:holdcust|inbound in-hold): hold [^\n]*\(", driver),
+      (re.search(r"(?:holdcust|inbound in-hold): hold [^\n]*\([^\n]*", driver) or [""])[0][:160])
+check("the service says the hold is on, with its folder",
+      any(s.get("dir") == "/prompts" for s in log_lines("transfer hold: on")))
+sent = {"xfer-A": (MUSIC_FILE, MESSAGE_FILE, "3", "5"), "xfer-B": (MUSIC_FILE, MESSAGE_FILE, "3", "5"),
+        "xfer-C": ("", MESSAGE_FILE, "2", "5")}
+started = [s for s in hold_log if s.get("msg") == "transfer hold: started"]
+wrong = sorted({str(s.get("token")) for s in started if (s.get("music") or "", s.get("message") or "",
+                                                         str(s.get("firstS")), str(s.get("everyS")))
+                 != sent.get(s.get("token"))})
+refused = [s.get("why") for s in log_lines("transfer hold: refused")]
+check("every hold started with the sounds and times the application sent, and none was refused",
+      bool(started) and not wrong and not refused,
+      "%d started, wrong for %s, refused: %s" % (len(started), wrong, refused))
+a_story, a_stops = story("xfer-A"), hold_stops("xfer-A")
+check("xfer-A started and was cleared two or three times (the 100 ms release may or may not reach the "
+      "service as a change of its own), the first time after two whole messages",
+      a_story in (["started", "cleared"] * 2, ["started", "cleared"] * 3) and str(a_stops[0].get("messages")) == "2",
+      "%s, messages %s" % (a_story, [s.get("messages") for s in a_stops]))
+
+cust, seller_far = tone_windows(carrier, "+4744446245"), tone_windows(carrier, "+4755554260")
+seller_in = stamp(driver, "dial seller-holdcust into predial-holdcust")
+h1, r1, h2, h3, r3, h4 = [stamp(driver, "holdcust: hold %s" % what) for what in (
+    "A1 xfer-A set", "A1 released", "A2 xfer-A set", "A3 xfer-A set", "A3 released", "A4 xfer-B set")]
+cust_end = cust[-1][0] if cust else None  # the customer's far end hung up there
+a_timed = None not in (seller_in, h1, r1, h2, h3, r3, h4, cust_end)
+before = (heard(cust, 1000, seller_in + 2000, h1), heard(seller_far, 600, seller_in + 2000, h1)) if a_timed else (0, 0)
+check("before the hold the customer hears the seller, and the seller the customer", min(before) >= 3,
+      "%d and %d windows" % before)
+
+music_1, msg_1 = (first(cust, 1150, h1), first(cust, 1600, h1)) if a_timed else (None, None)
+music_4 = first(cust, 1150, h4) if a_timed else None
+check("the customer hears the music within a second of being held",
+      None not in (music_1, music_4) and music_1 - h1 <= 1200 and music_4 - h4 <= 1200,
+      "after %s and %s ms" % (music_1 - h1 if music_1 else "-", music_4 - h4 if music_4 else "-"))
+seller_held = heard(cust, 1000, h1 + 500, r1) + heard(cust, 1000, h4 + 500, cust_end + 1) if a_timed else -1
+check("and never hears the seller while held", seller_held == 0, "%d windows" % seller_held)
+
+msg_1_end = last(cust, 1600, msg_1, msg_1 + 3600) if msg_1 else None
+whole_1 = heard(cust, 1600, msg_1, msg_1 + 3400) if msg_1 else 0
+check("the message begins three seconds into the music, and is played whole",
+      None not in (music_1, msg_1) and 2400 <= msg_1 - music_1 <= 3600 and whole_1 >= 13,
+      "%s ms in, %d windows of 200 ms" % (msg_1 - music_1 if None not in (music_1, msg_1) else "never", whole_1))
+tone_1450 = first(cust, 1450, msg_1_end) if msg_1_end else None
+resumed = heard(cust, 1150, msg_1_end, tone_1450) if None not in (msg_1_end, tone_1450) else -1
+check("after the message the music carries on where it stopped, not from its start", 1 <= resumed <= 7,
+      "%d windows of 1150 Hz before its 1450 Hz; from the start it would be about 20" % resumed)
+msg_2 = first(cust, 1600, msg_1_end + 1000) if msg_1_end else None
+check("the next message comes after five seconds of music: 5.3 s after the first one ended",
+      None not in (msg_1_end, msg_2) and msg_2 < r1 and 4700 <= msg_2 - msg_1_end <= 5900,
+      "%s ms" % (msg_2 - msg_1_end if None not in (msg_1_end, msg_2) else "never"))
+msg_2_end = last(cust, 1600, msg_2, msg_2 + 3600) if msg_2 else None
+played_1450 = heard(cust, 1450, tone_1450, msg_2) if None not in (tone_1450, msg_2) else 0
+wrapped = heard(cust, 1150, msg_2_end, r1) if msg_2_end else 0
+check("then the music wraps round to its start: 1150 Hz again after its 1450 Hz",
+      played_1450 >= 10 and wrapped >= 3, "%d windows of 1450 Hz, then %d of 1150 Hz" % (played_1450, wrapped))
+# The repeat changes nothing in LiveKit, so the service is never told of it:
+# this is the application's repeat seen end to end, not the service's rule for
+# the same token (pkg/callext/hold_test.go TestTheHoldsToken covers that).
+check("the same request sent again a second in leaves the hold alone (LiveKit sees no change): 1450 Hz "
+      "comes after four seconds of music, 7.3 s in, as in one unbroken hold",
+      None not in (music_1, tone_1450) and 6700 <= tone_1450 - music_1 <= 7900,
+      "%s ms in" % (tone_1450 - music_1 if None not in (music_1, tone_1450) else "never"))
+
+# The seller keeps listening to the customer all along, so anything the hold
+# put into the room would reach the seller's far end; and with it the seller's
+# headset and the recording.
+leaked = sum(heard(seller_far, f) for f in HOLD_SOUNDS)
+spans = ((h1 + 500, r1), (h3 + 500, r3), (h4 + 500, cust_end - 1000)) if a_timed else ()
+while_held = [freqs for t, freqs in seller_far if any(a <= t < b for a, b in spans)]
+through = sum(1 for freqs in while_held if 600 in freqs)
+check("the seller's far end never hears the music or the message, and hears the customer all through every hold",
+      len(seller_far) >= 50 and leaked == 0 and bool(while_held) and through >= 0.9 * len(while_held),
+      "%d windows with a hold sound; the customer in %d of %d windows while held" % (leaked, through, len(while_held)))
+
+after_r1 = sum(heard(cust, f, r1 + 500, h2) for f in HOLD_SOUNDS) if a_timed else -1
+back = first(cust, 1000, r1) if a_timed else None
+check("after the release no hold sound from half a second on, and the seller again within 3.5 s",
+      after_r1 == 0 and back is not None and back < h2 and back - r1 <= 3500,
+      "%d windows with a hold sound; the seller after %s ms" % (after_r1, back - r1 if back else "-"))
+
+music_3 = first(cust, 1150, h3) if a_timed else None
+again_1150 = heard(cust, 1150, h3 + 500, h3 + 2500) if a_timed else 0
+seller_3 = heard(cust, 1000, h3 + 500, r3) if a_timed else -1
+check("held again 100 ms after a release (a failed commit): the music within a second, and never the seller",
+      music_3 is not None and music_3 - h3 <= 1200 and again_1150 >= 5 and seller_3 == 0,
+      "music after %s ms and in %d of the next 10 windows; the seller in %d windows" % (
+          music_3 - h3 if music_3 else "-", again_1150, seller_3))
+
+msg_b = first(cust, 1600, h4) if a_timed else None
+msg_b_end = last(cust, 1600, msg_b, msg_b + 3600) if msg_b else None
+early_1450 = heard(cust, 1450, h4, msg_b_end) if msg_b_end else -1
+check("the second transfer (xfer-B) plays the music from its start: three seconds of 1150 Hz, then the "
+      "message, and no 1450 Hz before the message has ended",
+      None not in (music_4, msg_b) and 2400 <= msg_b - music_4 <= 3600
+      and heard(cust, 1150, h4, msg_b) >= 10 and early_1450 == 0,
+      "the message %s ms into the music, %d windows of 1450 Hz before its end" % (
+          msg_b - music_4 if None not in (music_4, msg_b) else "never", early_1450))
+b_story = story("xfer-B")
+check("the customer hangs up during it: the hold stops with the reason call-ended",
+      b_story == ["started", "call-ended"] and a_timed and cust_end - h4 >= 5000,
+      "%s; the customer's far end last heard something %s ms into the hold" % (
+          b_story, cust_end - h4 if a_timed else "?"))
+
+print("== inbound: a held caller, with a message only (transfer_hold)")
+# drive.py holds the sixth inbound caller (700 Hz) once the other party
+# (1000 Hz) has arrived: xfer-C with a message only, two seconds in and then
+# after every five seconds of silence, released twelve seconds later.
+inh, agent_c = tone_windows(driver, "in-hold"), tone_windows(carrier, "+4733337245")
+acked, _, joined, hung_up, _ = stamps("in-hold")
+hc, rc = stamp(driver, "inbound in-hold: hold C xfer-C set"), stamp(driver, "inbound in-hold: hold C released")
+c_timed = None not in (acked, joined, hung_up, hc, rc)
+c_stops = hold_stops("xfer-C")
+check("the log: xfer-C started, and was cleared after one whole message",
+      story("xfer-C") == ["started", "cleared"] and str(c_stops[0].get("messages")) == "1",
+      "%s, messages %s" % (story("xfer-C"), [s.get("messages") for s in c_stops]))
+ringing = heard(inh, 425, acked, joined) if c_timed else 0
+rang_again = heard(inh, 425, joined + 1000, hung_up) if c_timed else -1
+check("the ringing tone stops when the other party arrives, and never comes back, the hold included",
+      ringing >= 3 and rang_again == 0, "%d windows before, %d after" % (ringing, rang_again))
+before_c = heard(inh, 1000, joined + 2000, hc) if c_timed else 0
+check("before the hold the caller hears the other party", before_c >= 3, "%d windows" % before_c)
+msg_c = first(inh, 1600, hc) if c_timed else None
+quiet_first = sum(1 for t, freqs in inh if hc + 500 <= t < msg_c and freqs) if msg_c else -1
+whole_c = heard(inh, 1600, msg_c, msg_c + 3400) if msg_c else 0
+# Counted from the request, as there is no music to count from: the service's
+# own start (the image runs emulated on the laptop) is in it.
+check("held: silence, then the message two seconds in, played whole",
+      quiet_first == 0 and 1400 <= msg_c - hc <= 3000 and whole_c >= 13,
+      "%s ms in, %d windows of it, %d windows with a sound before it" % (
+          msg_c - hc if msg_c else "never", whole_c, quiet_first))
+msg_c_end = last(inh, 1600, msg_c, msg_c + 3600) if msg_c else None
+msg_c2 = first(inh, 1600, msg_c_end + 1000) if msg_c_end else None
+quiet_between = sum(1 for t, freqs in inh if msg_c_end < t < msg_c2 and freqs) if msg_c2 else -1
+check("silence between the messages, and the next one after five seconds of it: 5.3 s after the first ended",
+      quiet_between == 0 and msg_c2 < rc and 4700 <= msg_c2 - msg_c_end <= 5900,
+      "%s ms, %d windows with a sound in between" % (msg_c2 - msg_c_end if msg_c2 else "never", quiet_between))
+held_c = sum(heard(inh, f, hc + 500, rc) for f in (1000, 1150, 1450)) if c_timed else -1
+check("while held the caller never hears the other party or any music", held_c == 0, "%d windows" % held_c)
+back_c = first(inh, 1000, rc) if c_timed else None
+after_c = heard(inh, 1600, rc + 500, hung_up) if c_timed else -1
+check("after the release the caller hears the other party within 3.5 s, and no message from half a second on",
+      back_c is not None and back_c - rc <= 3500 and after_c == 0,
+      "the other party after %s ms, %d windows of the message" % (back_c - rc if back_c else "-", after_c))
+agent_held = [freqs for t, freqs in agent_c if c_timed and hc + 500 <= t < rc]
+caller_heard = sum(1 for freqs in agent_held if 700 in freqs)
+check("the other party's far end never hears the message, and hears the caller all through the hold",
+      len(agent_c) >= 50 and heard(agent_c, 1600) == 0 and bool(agent_held) and caller_heard >= 0.9 * len(agent_held),
+      "%d windows of the message; the caller in %d of %d windows while held" % (
+          heard(agent_c, 1600), caller_heard, len(agent_held)))
+
 print("== outbound over TCP")
 check("all TCP calls shared one connection to the carrier",
       carrier.count("tcp connection opened") == 1, "%d opened" % carrier.count("tcp connection opened"))
@@ -330,12 +509,13 @@ check("the carrier saw the authenticated INVITE of all 40",
 
 print("== event stream")
 calls = {r["callId"] for r in stream}
-check("the stream has entries for every call", len(calls) >= 66, "%d calls, %d entries" % (len(calls), len(stream)))
+check("the stream has entries for every call", len(calls) >= 70, "%d calls, %d entries" % (len(calls), len(stream)))
 # Every number the drivers dial or present, written out: a pattern for "any
 # phone number" would also match the millisecond timestamps in the stream.
-TEST_NUMBERS = ["4711111486", "4722222000", "4733333200", "4733335208", "4733336208", "4744444208", "4755551208",
-                "4755552208", "4766666486", "4777777000", "4788888200", "47888880486", "47888881486", "47888882486",
-                "4799999999", "4799999901", "4799999902", "4799999903", "4799999904", "4700000001", "4700000002", "4700000003", "4700000004",
+TEST_NUMBERS = ["4711111486", "4722222000", "4733333200", "4733335208", "4733336208", "4733337245", "4744444208",
+                "4744446245", "4755551208", "4755552208", "4755554260", "4766666486", "4777777000", "4788888200",
+                "47888880486", "47888881486", "47888882486", "4799999999", "4799999901", "4799999902", "4799999903",
+                "4799999904", "4799999905", "4700000001", "4700000002", "4700000003", "4700000004",
                 "4791000486", "4791000480", "4791000503", "4791000603", "4791000000",
                 "4791000200", "4791001200"] + ["47600%05d486" % i for i in range(40)]
 check("no phone number in the stream",

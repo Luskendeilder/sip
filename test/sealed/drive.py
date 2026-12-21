@@ -4,15 +4,20 @@ Creates trunks and a dispatch rule on the LiveKit server, then places:
   - three outbound calls over UDP (busy, ring-out, answered),
   - a warm-transfer room (customer leg, a consult leg told not to hear the
     customer, and a control leg),
+  - a warm transfer whose customer is held the way the application holds one
+    (one UpdateParticipant carries the permission and the tilbyderen.hold*
+    attributes that name the waiting music and the message): held, released,
+    held again, and held for a second transfer until the customer hangs up,
   - the same three outbound calls over TCP plus three at once,
-  - five inbound calls, acting as the carrier itself, each listening to what
+  - six inbound calls, acting as the carrier itself, each listening to what
     the caller hears. On four of them it tells the service, the way the
     application does (attributes set with UpdateParticipant), which message
     to play and what follows it: one call with no instruction (the ringing
     tone only), "wait" (the message between rings, cut off when a second leg
     is brought into the room), "hangup" (the message once, then the service
     hangs up), "hangup" told four seconds late, and "hangup" with a file that
-    does not exist.
+    does not exist. On the sixth the caller is held, with a message only,
+    once the other party has arrived.
 In `waited` mode it places dials that wait for the answer, the way the
 application places manual and consult legs.
 It prints what the caller side and the room saw. run.sh collects the rest.
@@ -198,6 +203,13 @@ if len(sys.argv) > 1 and sys.argv[1] == "drain":
     sys.exit(0)
 
 # ── setup ────────────────────────────────────────────────────────────────────
+# The sounds run.sh wrote, named as the application names them: the message
+# (3 s of 1600 Hz) and the waiting music (4 s of 1150 Hz, then 4 s of 1450 Hz).
+PROMPT_FILE = os.environ.get("PROMPT_FILE", "")
+HOLD_MUSIC_FILE = os.environ.get("HOLD_MUSIC_FILE", "")
+if not PROMPT_FILE or not HOLD_MUSIC_FILE:
+    say("setup: PROMPT_FILE or HOLD_MUSIC_FILE not given")
+    sys.exit(2)
 trunk = twirp("SIP", "CreateSIPOutboundTrunk", {"trunk": {
     "name": "carrier", "address": CARRIER, "numbers": ["+4700000001"],
     "auth_username": "trunkuser", "auth_password": "trunkpass"}})
@@ -265,6 +277,105 @@ for identity, number, attrs in (
 time.sleep(10.5)  # every leg is hung up by its far end eight seconds after its answer
 
 
+# ── a held customer: waiting music and a message (transfer_hold) ────────────
+# The application holds the customer of a warm transfer with ONE
+# UpdateParticipant on the customer's own leg: the permission (it stops
+# hearing the room) and five attributes that tell the service what to play
+# into that leg instead. The release gives the permission back and clears the
+# five in one request too. Both go through the application's
+# rooms.setParticipantPermission (apps/server/src/voice/livekit/rooms.ts),
+# which set_permission copies.
+HOLD_KEYS = ("tilbyderen.hold", "tilbyderen.hold_music", "tilbyderen.hold_message",
+             "tilbyderen.hold_first", "tilbyderen.hold_every")
+
+
+def set_permission(room, identity, change, attributes):
+    """UpdateParticipant REPLACES the whole permission set, so the change is
+    laid over the leg's current set (a SIP leg must keep can_update_metadata,
+    or its own sip.* attributes stop working) and sent with the attributes in
+    one request. Returns "" or the error, for the log line."""
+    current = twirp("RoomService", "GetParticipant", {"room": room, "identity": identity}, room=room)
+    if "_error" in current:
+        return " (GetParticipant error %s)" % current["_error"]
+    # LiveKit replies with the proto field names, the ones the request takes.
+    permission = current["permission"]
+    permission.update(change)
+    out = twirp("RoomService", "UpdateParticipant", {
+        "room": room, "identity": identity, "permission": permission, "attributes": attributes}, room=room)
+    return " (error %s)" % out["_error"] if "_error" in out else ""
+
+
+def hold(who, step, room, identity, token, music, message, first, every):
+    """Hold a leg as the application does (transferSteps applyHold). "" names
+    no sound; the two times always go with a token."""
+    err = set_permission(room, identity, {"can_subscribe": False, "can_publish": True},
+                         dict(zip(HOLD_KEYS, (token, music, message, str(first), str(every)))))
+    say("%s: hold %s %s set t=%d%s" % (who, step, token, now_ms(), err))
+
+
+def release(who, step, room, identity, other):
+    """Release a leg as the application does (transferSteps releaseHold): the
+    permission back and the five attributes cleared ("" deletes one) in one
+    request, then the leg subscribed to `other` again at once."""
+    err = set_permission(room, identity, {"can_subscribe": True, "can_publish": True}, dict.fromkeys(HOLD_KEYS, ""))
+    at = now_ms()
+    sids = [t.get("sid") for p in participants(room) if p.get("identity") == other for t in p.get("tracks") or []]
+    if sids:
+        out = twirp("RoomService", "UpdateSubscriptions", {
+            "room": room, "identity": identity, "track_sids": sids, "subscribe": True}, room=room)
+        err += " (UpdateSubscriptions error %s)" % out["_error"] if "_error" in out else ""
+    else:
+        err += " (%s has no track)" % other
+    say("%s: hold %s released t=%d%s" % (who, step, at, err))
+
+
+# A warm transfer of a dialler customer (600 Hz), held four times. A second
+# SIP leg stands in for the seller's browser (1000 Hz): like the seller, it
+# never stops listening to the customer, so its far end hears whatever the
+# customer's side puts into the room, and must never hear the hold's sound.
+# The customer's far end hangs up 45 s after its answer, the seller's 60 s.
+dial("holdcust", "+4744446245")
+time.sleep(1.6)
+out = twirp("SIP", "CreateSIPParticipant", {
+    "sip_trunk_id": trunk_id, "sip_call_to": "+4755554260", "room_name": "predial-holdcust",
+    "participant_identity": "seller-holdcust", "participant_name": "seller",
+    "participant_attributes": {"tb.role": "seller"}, "hide_phone_number": True})
+say("dial seller-holdcust into predial-holdcust t=%d -> %s" % (
+    now_ms(), out.get("sip_call_id") or out.get("sipCallId") or out))
+time.sleep(4.4)
+room_a, customer_a, seller_a = "predial-holdcust", "sip-holdcust", "seller-holdcust"
+sounds = (HOLD_MUSIC_FILE, PROMPT_FILE, 3, 5)  # the message 3 s in, then after every 5 s of music
+# xfer-A: held, and the same request sent again a second later (the
+# application holds when a colleague accepts and again when the consult
+# begins), then released at 16 s. The second request changes nothing in
+# LiveKit, so the service is not told of it at all: this shows that the
+# application's repeat leaves the hold alone, not the service's own rule for
+# the same token, which only its unit test reaches (TestTheHoldsToken).
+hold("holdcust", "A1", room_a, customer_a, "xfer-A", *sounds)
+time.sleep(1)
+hold("holdcust", "A1 again", room_a, customer_a, "xfer-A", *sounds)
+time.sleep(15)
+release("holdcust", "A1", room_a, customer_a, seller_a)
+time.sleep(4)
+# A failed commit: held, released 100 ms later (the commit), and held again
+# with the same token 100 ms after that (the switch-over failed); released
+# six seconds later.
+hold("holdcust", "A2", room_a, customer_a, "xfer-A", *sounds)
+time.sleep(0.1)
+release("holdcust", "A2", room_a, customer_a, seller_a)
+time.sleep(0.1)
+hold("holdcust", "A3", room_a, customer_a, "xfer-A", *sounds)
+time.sleep(6)
+release("holdcust", "A3", room_a, customer_a, seller_a)
+time.sleep(3)
+# xfer-B: a second transfer in the same call. The customer hangs up during it.
+hold("holdcust", "A4", room_a, customer_a, "xfer-B", *sounds)
+deadline = time.time() + 20
+while time.time() < deadline and any(p.get("identity") == customer_a for p in participants(room_a)):
+    time.sleep(0.15)
+say("holdcust: the customer hung up t=%d" % now_ms())
+
+
 # ── the same three outbound calls over TCP (what production uses) ───────────
 tcp = twirp("SIP", "CreateSIPOutboundTrunk", {"trunk": {
     "name": "carrier-tcp", "address": CARRIER, "numbers": ["+4700000002"],
@@ -288,11 +399,7 @@ trunk_id = udp_trunk_id
 # service's BYE, and hears what the caller hears. The service is told what to
 # play the way the application tells it: two attributes on the caller's own
 # participant, set with UpdateParticipant and nothing else.
-PROMPT_FILE = os.environ.get("PROMPT_FILE", "")  # the message run.sh wrote: 3 s of 1600 Hz
 NO_SUCH_FILE = PROMPT_FILE.split("/")[0] + "/" + "0" * 64 + ".wav"
-if not PROMPT_FILE:
-    say("inbound: no PROMPT_FILE given")
-    sys.exit(2)
 sip_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sip_sock.bind(("0.0.0.0", 5060))
 sip_sock.settimeout(0.2)
@@ -510,5 +617,25 @@ call.instruct(NO_SUCH_FILE, "hangup")
 call.listen(10)
 call.hang_up()
 call.end()
+
+# 6. A warm transfer of an inbound caller, with a message only. The other
+#    party arrives (the ringing tone stops), then the caller is held: two
+#    seconds of silence, the message, five seconds of silence, the message
+#    again; released at 12 s, in the middle of that second playing, it hears
+#    the other party again. The driver never touches the other party's
+#    listening. Its far end hangs up 45 s after its answer.
+call = inbound("in-hold", "+4799999905", 41010)
+call.listen_until(3.0)
+call.agent_leg("+4733337245")
+call.listen(4)
+hold("inbound in-hold", "C", call.room, call.identity, "xfer-C", "", PROMPT_FILE, 2, 5)
+call.listen(12)
+release("inbound in-hold", "C", call.room, call.identity, "agent-in-hold")
+call.listen(4)
+call.hang_up()
+call.end()
+deadline = time.time() + 45
+while time.time() < deadline and any(p.get("identity") == "agent-in-hold" for p in participants(call.room)):
+    time.sleep(0.5)
 time.sleep(2)
 say("done")

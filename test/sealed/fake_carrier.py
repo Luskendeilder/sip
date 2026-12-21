@@ -9,6 +9,8 @@ the dialled number:
               the ACK it hangs up with a BYE carrying a Q.850 cause
   ...208  ->  the same, but it hangs up eight seconds after the ACK (a call
               that is still live when the service is told to stop)
+  ...245, ...260  ->  the same, 45 and 60 seconds after the ACK (the customer
+              and the seller of a warm transfer whose customer is held)
 Like Telavox it first challenges every INVITE with 407. Every message it sees
 is printed, so a test can read what the SIP service really put on the wire.
 
@@ -45,9 +47,12 @@ REJECTIONS = {
     "503": ("Service Unavailable", 41, "Temporary failure"),
     "603": ("Decline", 21, "Call rejected"),
 }
+# Calls that are answered, by the last three digits of the dialled number:
+# how many seconds after the ACK the far end hangs up.
+ANSWERED = {"200": 3, "208": 8, "245": 45, "260": 60}
 # What the far end of an answered call sounds like, by dialled number, so a
 # test can tell who hears whom. 1000 Hz unless listed.
-TONES = {"+4744444208": 600, "+4755551208": 900, "+4755552208": 1300}
+TONES = {"+4744444208": 600, "+4755551208": 900, "+4755552208": 1300, "+4744446245": 600}
 
 
 def log(msg):
@@ -122,7 +127,7 @@ def run_call(call_id):
         phrase, cause, text = REJECTIONS[number[-3:]]
         respond(dest, int(number[-3:]), phrase, headers, tag,
                 extra=['Reason: Q.850;cause=%d;text="%s"' % (cause, text)])
-    elif number.endswith("200") or number.endswith("208"):
+    elif number[-3:] in ANSWERED:
         tone = ToneSession(number, TONES.get(number, 1000), log)
         with lock:
             c["tone"] = tone
@@ -135,7 +140,7 @@ def run_call(call_id):
 
 def hang_up(call_id):
     c = calls[call_id]
-    time.sleep(8 if c["number"].endswith("208") else 3)
+    time.sleep(ANSWERED[c["number"][-3:]])
     headers = c["headers"]
     contact = get(headers, "Contact").strip()
     uri = contact[contact.find("<") + 1:contact.find(">")] if "<" in contact else contact
@@ -180,7 +185,7 @@ def handle(text, dest):
     elif method == "ACK":
         c = calls.get(call_id)
         log("<- ACK over %s (%s)" % (dest[0], get(headers, "CSeq")))
-        if c and c["number"][-3:] in ("200", "208") and not c.get("acked"):
+        if c and c["number"][-3:] in ANSWERED and not c.get("acked"):
             c["acked"] = True
             host, port = media_address(c["sdp"])
             if c.get("tone") and host and port:

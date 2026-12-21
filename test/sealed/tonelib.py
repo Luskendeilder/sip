@@ -4,12 +4,14 @@ Every stand-in endpoint of a call (the carrier's side of an outbound call, the
 caller's side of the inbound call) sends a sine wave of its own frequency as
 G.711 mu-law RTP, and logs, five times a second, which of the known
 frequencies it hears. check.py reads those lines to tell who heard whom, and
-when: the ringing tone, the message, the audio of the other party, or nothing.
+when: the ringing tone, the message, the waiting music, the audio of the other
+party, or nothing.
 
     python tonelib.py message <folder> <organisation id>
+    python tonelib.py music <folder> <organisation id>
 
-writes the message file of the inbound calls (write_message) and prints its
-name; run.sh does that before the image starts.
+writes the message file, or the waiting music of a held transfer
+(write_sound), and prints its name; run.sh does that before the image starts.
 """
 import hashlib
 import math
@@ -25,13 +27,17 @@ RATE = 8000
 FRAME = 160  # 20 ms
 WINDOW = 1600  # 200 ms of audio per report
 RINGBACK = 425  # ETSI ringing tone
-MESSAGE = 1600  # the message file a caller hears (write_message)
-MESSAGE_SECONDS = 3
-# Every frequency a stand-in sends, plus the ringing tone and the message.
-# Far enough apart for a 200 ms window to tell them from each other.
-KNOWN = (425, 600, 700, 900, 1000, 1300, 1600)
+# The sounds the application stores (write_sound), as (frequency, seconds) in
+# the order they play. The message a caller or a held customer hears: three
+# seconds of 1600 Hz. The waiting music of a held transfer: four seconds of
+# 1150 Hz, then four of 1450 Hz, so that where the music carries on after a
+# message, and where it wraps round to its start, can be heard.
+SOUNDS = {"message": ((1600, 3),), "music": ((1150, 4), (1450, 4))}
+# Every frequency a stand-in sends, plus the ringing tone and the stored
+# sounds. Far enough apart for a 200 ms window to tell them from each other.
+KNOWN = (425, 600, 700, 900, 1000, 1150, 1300, 1450, 1600)
 # A tone counts as heard above this amplitude (16-bit scale). The stand-ins
-# send at 8000; the ringing tone and the message are about 16000.
+# send at 8000; the ringing tone and the stored sounds are about 16000.
 HEARD_ABOVE = 1200
 
 
@@ -149,19 +155,22 @@ class ToneSession:
                     self.label, int(time.time() * 1000), ",".join(str(f) for f in heard) or "-"))
 
 
-def write_message(folder, org):
-    """Write the message file of the inbound calls where the application would put it.
+def write_sound(folder, org, name):
+    """Write one of SOUNDS where the application would put it.
 
     It is exactly what the application writes (promptWavHeader in
     apps/server/src/data/inboundLine.ts in tilbyderen-web-enkel): a 44-byte
-    header, then three seconds of 16-bit mono samples at 16 kHz, here 1600 Hz
-    so that it can be told from the ringing tone and from every stand-in. Its
-    name is the SHA-256 of its bytes. Returns the name relative to `folder`,
-    which is what the application puts in the tilbyderen.prompt_file attribute.
+    header, then 16-bit mono samples at 16 kHz, here pure tones so that each
+    sound can be told from the ringing tone and from every stand-in. Every
+    part is a whole number of cycles long, so one part runs into the next, and
+    the end of the music into its start, without a click. Its name is the
+    SHA-256 of its bytes. Returns the name relative to `folder`, which is what
+    the application puts in the call's attributes (tilbyderen.prompt_file,
+    tilbyderen.hold_message, tilbyderen.hold_music).
     """
     rate = 16000
-    samples = b"".join(struct.pack("<h", int(16000 * math.sin(2 * math.pi * MESSAGE * i / rate)))
-                       for i in range(rate * MESSAGE_SECONDS))
+    samples = b"".join(struct.pack("<h", int(16000 * math.sin(2 * math.pi * freq * i / rate)))
+                       for freq, seconds in SOUNDS[name] for i in range(rate * seconds))
     header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(samples), b"WAVE", b"fmt ", 16, 1, 1,
                          rate, rate * 2, 2, 16, b"data", len(samples))
     data = header + samples
@@ -183,5 +192,5 @@ def media_address(sdp):
     return host, port
 
 
-if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "message":
-    print(write_message(sys.argv[2], sys.argv[3]))
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] in SOUNDS:
+    print(write_sound(sys.argv[2], sys.argv[3], sys.argv[1]))
