@@ -10,6 +10,11 @@ clean merge nor a green build proves the fork's behaviour is still there.
 It needs Docker and nothing else, and takes about six minutes. Exit
 code 0 means every check passed. The output of the run is left in `out/`.
 
+From Git Bash on Windows, put `MSYS_NO_PATHCONV=1` in front (and give `OUT`
+as a `C:/...` path if you set it). Without it, Git Bash rewrites the
+containers' own paths such as `/tonelib.py` into Windows paths, and the run
+stops at its first container.
+
 ## Why "sealed"
 
 Everything runs on a docker network created with `--internal`: no container on
